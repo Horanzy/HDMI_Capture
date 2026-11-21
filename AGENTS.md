@@ -2,13 +2,21 @@
 
 ## 分支状态
 
-当前文件描述 `feat/ddr3-line-buffer`。`main` 仍是无 DDR3 的固定 422 基线
-（`32917c8`），不要把本文件的 DDR 通路、IP 或引脚要求套用到 `main`。
+当前 `main` 已切换为 **`v1.0`（`v34`）DDR3 + 自主冷启 + 强健模式切换固件**
+（替代原无 DDR3 基线 `32917c8`）。
 
-当前选定 DDR 候选证据为 `validation/ddr3_mdrp_over5/`；它仍是板级候选，
-不是已通过 DDR 校准或硬件吞吐验收的固件。
+- **当前 `v1.0` 比特流**：`hdmi_capture_v1.0.fs`（由 `test_selftest.gprj` /
+  `it68051_capture_top_selftest.v` 生成，与 `bringup_v34_robust.fs` 同一 SHA256
+  `89AB0003E6860606F155FA1E52AC64289F6E6C777FE0E834A8D88DD6E7D869E6`，0 setup /
+  0 hold）。
+- **板级已测项**：纯自主冷启（无 CH341 干预）、2K120 持续吞吐
+  `124.63–124.75 MB/s`（`64/64` 完整帧、0 丢行）、高强度分辨率/刷新率来回
+  切换自动恢复、FT601 `--txtest` `337.02 MB/s` 全 32-bit 零误码、2K120 抓图
+  画质与居中裁剪确认。
+- **未覆盖的正式 signoff 项**：非 2K 分辨率静态单帧居中/色条核对、2K144 实板
+  长跑、HDMI 物理拔插与端到端延迟标定。
 
-## 当前架构（feature 分支）
+## 当前架构（`main` / `v1.0`）
 
 ```text
 IT68051 FullBusDDR -> iddr_bus_in -> video_stream
@@ -22,13 +30,23 @@ IT68051 FullBusDDR -> iddr_bus_in -> video_stream
   默认通路的带宽结论。
 - DDR3 **不攒整帧**。`ddr3_line_buffer` 把 2Gbit 空间当作 128bit 字环形队列；
   默认 `RING_WORDS_LOG2=24`、读水位 64 字、逻辑积压上限
-  `MAX_BACKLOG_WORDS=256`（4KiB）。
+  `MAX_BACKLOG_WORDS=65536`（1 MiB）、读写交替块大小 `BURST_WORDS=32`。
 - 写侧两项预取、读侧多 outstanding、输出 FIFO 空间预留；双向同时工作时
-  读写交替，单向可占满命令槽。
+  以 32-word 块交替，单向可占满命令槽。
 - `backlog_throttle` 同步回视频域阻止新行，整行丢弃计入 `drop_cnt`；
   已进入 FIFO/ring 的数据继续排空，写指针不得覆盖未读数据。
 - `init_calib_complete` 同步到 USB 域门控流输出。DDR3 只吸收瞬时速率差和
   短时 USB 抖动，不突破长期平均带宽守恒，不承诺无限缓冲。
+- **v1.0 切换鲁棒性机制**：
+  - `video_stream`：`after_vs` 屏蔽 VBlank `htot` 污染、移除奇偶误杀、`dim_mismatch`
+    实时比对 `exp_de_w`/`exp_v_act` 检测任意宽高/缩小切换、行中途断流零填充
+    补齐 101 字原子包。
+  - `init_ctrl`：失锁必清 `detect_done`、9 档 HDMI 2.0 EQ 循环（`6→7→8→9→5→4→3→2→1`）、
+    HDMI 1.4/拔线恢复（`722/727..729/7E5/02B`）、`0x22` 后重建 Even-Odd `0x64` /
+    `1C4=0x40` / `1C9=0x22` / `0x4F` 解除 AVMute；有 5V 输入时 1.5 s 保 HPD
+    Port-1 软复位、3.5 s（无时钟 6.0 s 单次）升级至 `M_RST_LO` 硬件全复位。
+  - `ft601_master` / `ft601_cmd_rx`：TXE 拒收零丢字重绕、4 KB 突发、`S_BURST`
+    排空超时逃逸、Fig 4.6 连续读 + 滑窗 `BFCP` 命令解码。
 
 ## 冻结决策
 
@@ -55,8 +73,10 @@ IT68051 FullBusDDR -> iddr_bus_in -> video_stream
 - DDR3-800：`Memory_Clock=400MHz`、1:4、x16、BL8、128bit 用户字。
 - 每次用户命令搬一个 16B 字，DDR 地址步进 `+8`；不要退回每字等读返回的
   旧 FSM，那会把双向吞吐限制在约 200MB/s。
-- DDR 球位以 `constr/ddr3.cst` 和已核对的 ACG525 `DDR3.csv` 为准：单端
-  `SSTL15_I`、差分 `SSTL15D_I`。不要再引用早期错误球位。
+- DDR 球位以 `constr/capture.cst` 的 ACG525 DDR3 段和已核对的 ACG525
+  `DDR3.csv` 为准：单端 `SSTL15_I`、差分 `SSTL15D_I`。不要再引用早期错误
+  球位。Gowin IDE 同时只支持一个 cst，所有物理约束统一在
+  `constr/capture.cst`，不要再拆出独立的 DDR cst 文件。
 - UI 域复位释放必须经 `ddr_ui_rst_sync`，不能直接把 USB 域释放当 UI 异步复位。
 
 ### 时序与构建
@@ -67,8 +87,9 @@ IT68051 FullBusDDR -> iddr_bus_in -> video_stream
 - 板级 I/O 数值是估算约束，不是叠层/长度 signoff。
 - `run_pnr.tcl` 必须显式固定 `place_option=0`、`route_option=0` 和
   `correct_hold_violation=1`，避免复用上一次试验的工程状态。
-- 当前选定结果：0 setup/0 hold，最差 `+0.032ns/+0.143ns`，
-  实际 Fmax 视频 151.334MHz、UI 105.526MHz。不得把该余量当成硬件实测结论。
+- 当前 `test_selftest.gprj`（`v1.0`）结果：0 setup / 0 hold，最差 `+0.003ns/+0.143ns`，
+  实际 Fmax 视频 `150.665MHz`、UI `105.463MHz`、USB `106.180MHz`。不得把该余量
+  当成硬件实测极限。
 
 ## 权威目录
 
@@ -77,15 +98,23 @@ IT68051 FullBusDDR -> iddr_bus_in -> video_stream
 
 ### RTL
 
-- `it68051_capture_top.v`：顶层、DCE、复位、CDC、FT601、DDR/mDRP 接线。
+- `it68051_capture_top.v` / `it68051_capture_top_selftest.v`：顶层（与带 1 ms 停流诊断心跳的 selftest 包装顶层）、DCE、复位、CDC、FT601、DDR/mDRP 接线。
 - `iddr_bus_in.v`：60bit DDR 输入；默认 YUV422 有 20 个 NC 通道。
 - `video_stream.v`：动态 crop、fmt 0–5、80→128bit 打包、行/状态包、
-  `ddr_throttle` 整行门控。
-- `ddr3_line_buffer.v`：DDR3 ring、预取、多 outstanding、积压水位和背压。
+  `dim_mismatch` 分辨率变化检测、原子零填充、`ddr_throttle` 整行门控。
+- `ddr3_line_buffer.v`：DDR3 ring、预取、多 outstanding、32-word 块交替、积压水位和背压。
 - `async_fifo_dc.v`：1024×128bit 双时钟 FIFO，不是整帧缓冲。
-- `csc_matrix_rom.v`、`init_ctrl.v`、`it68051_init_rom.v`、`edid_init.v`：
-  CSC、初始化、EDID、HPD/热插拔。
-- `ft601_master.v`、`ft601_cmd_rx.v`、`i2c_master_od.v`：主机链路与板级控制。
+- `csc_matrix_rom.v`、`init_ctrl.v`、`it68051_init_rom.v`、`it68051_init_rom_plain.v`、`edid_init.v`：
+  CSC、初始化、EDID、9 档 EQ、两级恢复看门狗、HPD/热插拔。
+- `init_ctrl.v` 视频服务链按 EVB `STATEV_VidStable` 时序在视频锁定后配置
+  TTL 输出通路（EvenOdd 双像素 `0xC0/0xBD/0xB0/0xC1`、`0x64` 模式位 +
+  `RegVidSRAMRst` 脉冲、`0x22 RegVdoRst` 脉冲、重配 `0x64` / `1C4=0x40` /
+  `1C9=0x22` / `0x4F`、之后才释放 tri-state）；
+  不要把 `0xC0/0xBD/0x64` 写回 EDID 脚本或初始化表里提前执行。
+- `rtl/edid_init.v` 是 `sw/gen_edid_init_rtl.py` 从
+  `sw/edid_lt2k120_final.json` 生成的产物，不要手改；脚本尾部以
+  `0x1C5=0xFF/0x1C6=0xFF`（视频 IO 三态）收尾，对应 EVB WaitSync 行为。
+- `ft601_master.v`、`ft601_cmd_rx.v`、`i2c_master_od.v`、`bringup_heartbeat.v`、`pattern_stream.v`：主机链路、板级控制与可选自检诊断模块。
 
 ### IP（全部保留，不要当垃圾删）
 
@@ -101,21 +130,21 @@ IT68051 FullBusDDR -> iddr_bus_in -> video_stream
 
 ### 约束与构建
 
-- `constr/capture.cst`、`constr/ddr3.cst`、`constr/timing.sdc`
-- `test.gprj`：当前 RTL 加 `ip/pll_mDRP_intf.v`、新 PLL wrapper、DDR PHY
-  和三个约束文件；不得引用已删除的变体 A 文件。
-- `run_flow.py`、`run_syn.tcl`、`run_pnr.tcl`：隔离运行、超时/停滞处理；
+- `constr/capture.cst`（含全部 IO 与 ACG525 DDR3 球位）、`constr/timing.sdc`、`constr/timing_selftest.sdc`
+- `test.gprj` / `test_selftest.gprj`：当前 RTL 加 `ip/pll_mDRP_intf.v`、新 PLL wrapper、DDR PHY
+  和约束文件；不得引用已删除的变体 A 文件。
+- `run_flow.py`、`run_syn.tcl`、`run_pnr.tcl`、`run_pnr_selftest.tcl`：隔离运行、超时/停滞处理；
   P&R 前强制重新综合并固定选定策略。
 
 ```powershell
-python run_flow.py --name ddr3_mdrp_over5_release --timeout 180 --stall 30
+python run_flow.py --name bringup_v34 --tcl run_pnr_selftest.tcl --timeout 240 --stall 60
 ```
 
 ### 主机、测试与 EDID
 
 - `sw/linux_rx.py`、`sw/test_linux_rx.py`：六格式、任意分包、完整帧校验。
-- `tb/ddr3_line_buffer_tb.v`：4000 字随机 ready/延迟/回卷自校验。
-- `tb/ddr3_line_buffer_throughput_tb.v`：20000 字持续满速自校验。
+- `sw/win_v31_verify.py`、`sw/pixmode_status.py`、`sw/it68051_probe.py`、`sw/gen_edid_init_rtl.py`、`sw/edid_lt2k120_final.json`：Windows 实测、只读 I2C 诊断与 EDID 生成。
+- `tb/ddr3_line_buffer_tb.v`、`tb/ddr3_line_buffer_throughput_tb.v`、`tb/ddr3_line_buffer_latency_tb.v`、`tb/ft601_cmd_dbg_tb.v`、`tb/i2c_master_od_tb.v`、`tb/bringup_heartbeat_tb.v`、`tb/heartbeat_arbiter_tb.v`、`tb/pattern_stream_tb.v`。
 - `model/check_packed422.py`、`model/check_csc_rom.py`、`edid/verify_edid.py`。
 
 ```powershell

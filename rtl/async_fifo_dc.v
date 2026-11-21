@@ -37,7 +37,8 @@ module async_fifo_dc #(
     input  wire              rd_en,
     output wire [DW-1:0]     rd_data,
     output wire              rd_valid,
-    output wire              rd_empty
+    output wire              rd_empty,
+    output wire [DEPTH_LOG2:0] rd_avail_words   // read-domain view (stale ~3 clk)
 );
 
     localparam AW = DEPTH_LOG2;          // address bits
@@ -92,9 +93,14 @@ module async_fifo_dc #(
     end
     assign wr_full = wr_full_q;
 
-    // free-space view (write domain, stale by ~2 wr_clk + 2 rd_clk)
-    wire [PW-1:0] rbin_w = gray2bin(rgray_wq2);
-    wire [PW-1:0] occ_w  = wbin - rbin_w;
+    // free-space view (write domain, stale by ~3 wr_clk + 2 rd_clk; registered
+    // gray2bin keeps the 11-bit XOR tree off the ddr_ui_clk critical path)
+    reg  [PW-1:0] rbin_wq;
+    always @(posedge wr_clk or negedge wr_rstn) begin
+        if (!wr_rstn) rbin_wq <= {PW{1'b0}};
+        else          rbin_wq <= gray2bin(rgray_wq2);
+    end
+    wire [PW-1:0] occ_w  = wbin - rbin_wq;
     localparam [PW-1:0] DEPTH_COUNT = {1'b1, {AW{1'b0}}};
     assign wr_free_words = DEPTH_COUNT - occ_w;
 
@@ -122,6 +128,14 @@ module async_fifo_dc #(
         else          rd_empty_q <= (rgray_next == wgray_rq2);
     end
     assign rd_empty = rd_empty_q;
+
+    // available-words view (read domain, conservative <= true occupancy)
+    reg  [PW-1:0] wbin_rq;
+    always @(posedge rd_clk or negedge rd_rstn) begin
+        if (!rd_rstn) wbin_rq <= {PW{1'b0}};
+        else          wbin_rq <= gray2bin(wgray_rq2);
+    end
+    assign rd_avail_words = wbin_rq - rbin;
 
     // ------------------------------------------------- registered read data
     reg [DW-1:0] rd_data_q;

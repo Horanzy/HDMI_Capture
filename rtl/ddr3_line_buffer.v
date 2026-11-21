@@ -6,20 +6,22 @@
 // buffer so writes can issue on consecutive UI cycles.  Reads support multiple
 // outstanding commands and reserve destination-FIFO space at command time.
 // The command channel is still shared, so simultaneous traffic alternates reads
-// and writes; unlike the old POP/WRITE + READ/RWAIT FSM, there is no per-word
-// prefetch or read-latency bubble in the command schedule.
+// and writes in BURST_WORDS-word chunks (amortizing DDR3 Write<->Read
+// turnaround and row switches instead of alternating every 16-byte word).
 //
 // The whole 2 Gbit device forms a ring, but backlog_throttle limits new capture
-// packets to a small low-latency backlog.  Existing FIFO/ring contents drain in
-// order and the write pointer never overwrites unread data.  Reads start at
+// packets to MAX_BACKLOG_WORDS (default 65536 = 1 MiB, absorbing a 2K120
+// active burst and draining during vblank).  Existing FIFO/ring contents drain
+// in order and the write pointer never overwrites unread data.  Reads start at
 // READ_WATERMARK words, or immediately for a tail when the input FIFO is empty.
 // This block deliberately does not parse packet headers.
 // -----------------------------------------------------------------------------
 `timescale 1ns/1ps
 module ddr3_line_buffer #(
-    parameter integer RING_WORDS_LOG2 = 24,
+    parameter integer RING_WORDS_LOG2  = 24,
     parameter [24:0] READ_WATERMARK    = 25'd64,
-    parameter [24:0] MAX_BACKLOG_WORDS = 25'd256
+    parameter [24:0] MAX_BACKLOG_WORDS = 25'd65536,
+    parameter integer BURST_WORDS      = 32
 ) (
     input  wire         clk_ui,
     input  wire         rst_n,
@@ -52,11 +54,14 @@ module ddr3_line_buffer #(
 
     localparam [24:0] RING_WORDS = (25'd1 << RING_WORDS_LOG2);
     localparam [27:0] ADDR_LAST  = (28'd1 << (RING_WORDS_LOG2 + 3)) - 28'd8;
+    localparam [5:0]  BURST_LAST = BURST_WORDS[5:0] - 6'd1;
 
     reg [27:0] wr_addr, rd_addr;
     reg [24:0] occupancy;
     reg [10:0] read_pending;
-    reg        last_was_write;
+    reg        dir_is_write;
+    reg [5:0]  burst_cnt;
+    wire       burst_done = (burst_cnt >= BURST_LAST);
 
     // Two entries plus one in-flight FIFO read cover the registered-read
     // async_fifo_dc latency while allowing one source word per UI cycle.
@@ -78,13 +83,13 @@ module ddr3_line_buffer #(
     wire read_available = read_want && (read_unissued != 25'd0)
                         && (dst_wr_free_words > read_pending);
 
-    // If both directions have work, alternate commands.  At UI=100 MHz this
-    // gives each direction ample margin over the default packed 2K144 rate;
-    // if either direction is idle, the other can use every command slot.
+    // If both directions have work, alternate in BURST_WORDS-word chunks to
+    // amortize DDR3 turnaround/row overhead; if either direction is idle, the
+    // other can use every command slot.
     reg select_write;
     always @(*) begin
         if (write_ready && read_available)
-            select_write = !last_was_write;
+            select_write = dir_is_write;
         else
             select_write = write_ready;
     end
@@ -115,7 +120,8 @@ module ddr3_line_buffer #(
             rd_addr <= 28'd0;
             occupancy <= 25'd0;
             read_pending <= 11'd0;
-            last_was_write <= 1'b0;
+            dir_is_write <= 1'b1;
+            burst_cnt    <= 6'd0;
             src_buf0 <= 128'd0;
             src_buf1 <= 128'd0;
             src_count <= 2'd0;
@@ -127,7 +133,8 @@ module ddr3_line_buffer #(
             rd_addr <= 28'd0;
             occupancy <= 25'd0;
             read_pending <= 11'd0;
-            last_was_write <= 1'b0;
+            dir_is_write <= 1'b1;
+            burst_cnt    <= 6'd0;
             src_count <= 2'd0;
             src_pending <= 1'b0;
         end else begin
@@ -158,11 +165,30 @@ module ddr3_line_buffer #(
 
             if (write_fire) begin
                 wr_addr <= (wr_addr == ADDR_LAST) ? 28'd0 : wr_addr + 28'd8;
-                last_was_write <= 1'b1;
-            end
-            if (read_fire) begin
+                if (dir_is_write) begin
+                    if (burst_done && read_available) begin
+                        dir_is_write <= 1'b0;
+                        burst_cnt    <= 6'd0;
+                    end else if (!burst_done) begin
+                        burst_cnt    <= burst_cnt + 6'd1;
+                    end
+                end else begin
+                    dir_is_write <= 1'b1;
+                    burst_cnt    <= 6'd1;
+                end
+            end else if (read_fire) begin
                 rd_addr <= (rd_addr == ADDR_LAST) ? 28'd0 : rd_addr + 28'd8;
-                last_was_write <= 1'b0;
+                if (!dir_is_write) begin
+                    if (burst_done && write_ready) begin
+                        dir_is_write <= 1'b1;
+                        burst_cnt    <= 6'd0;
+                    end else if (!burst_done) begin
+                        burst_cnt    <= burst_cnt + 6'd1;
+                    end
+                end else begin
+                    dir_is_write <= 1'b0;
+                    burst_cnt    <= 6'd1;
+                end
             end
 
             case ({write_fire, read_return})

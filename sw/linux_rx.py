@@ -412,6 +412,7 @@ class Receiver:
         self.gaps = 0
         self.resyncs = 0
         self.status_word = None
+        self.status_page = None
         self.drop_count = 0
         self.line_hist = deque(maxlen=4096)
         self.frame_hist = deque(maxlen=64)
@@ -491,7 +492,9 @@ class Receiver:
                           and bool(flags & FLAG_EOLF) == (line_idx == CROP_H - 1))
             valid_status = (typ == TYPE_STATUS and w1 == 0x0000FFFF
                             and (flags & (FLAG_EOLF | FLAG_OVERRUN)) == FLAG_EOLF)
-            valid = (bytes(mv[off + 9:off + 12]) == SYNC and fmt in FMT
+            valid = (bytes(mv[off + 9:off + 12]) == SYNC
+                     and (fmt in FMT
+                          or (typ == TYPE_STATUS and fmt in (6, 7)))  # selftest hb pages
                      and (valid_status or valid_line))
             if not valid:
                 self.resyncs += 1
@@ -504,6 +507,7 @@ class Receiver:
             self.drop_count = w3 & 0xFFFF
             if typ == TYPE_STATUS:
                 self.status_word = (w3 >> 16) & 0xFFFF
+                self.status_page = fmt
             else:
                 self._line(frame_idx, line_idx, flags, fmt,
                            mv[off + HDR_BYTES:off + pkt_len], t_now)
@@ -551,6 +555,24 @@ class Receiver:
                   (st, st >> 12, (st >> 8) & 15, (st >> 7) & 1, (st >> 6) & 1,
                    (st >> 5) & 1, (st >> 4) & 1, (st >> 3) & 1, (st >> 2) & 1,
                    (st >> 1) & 1, st & 1))
+        pg = self.status_page
+        if pg is not None:
+            v = self.drop_count
+            if pg == 0:
+                print("        hb P0: calib=%d pll_lock=%d ft601_rstn=%d "
+                      "sysrstn=%d i2c_stuck=%d main_st=%d" %
+                      ((v >> 12) & 1, (v >> 11) & 1, (v >> 10) & 1,
+                       (v >> 9) & 1, (v >> 8) & 1, v & 15))
+            elif pg in (1, 2, 3, 4):
+                print("        hb P%d: out echo word half=0x%04x" % (pg, v))
+            elif pg == 5:
+                print("        hb P5: out packets=%d" % v)
+            elif pg == 6:
+                print("        hb P6: out valid_magic=%d" % v)
+            elif pg == 7:
+                print("        hb P7: step=%d stream_en=%d stab=%d htot=%d "
+                      "int=%d" % ((v >> 7) & 0x1F, (v >> 4) & 1,
+                                  (v >> 3) & 1, (v >> 2) & 1, (v >> 1) & 1))
         if len(self.frame_hist) >= 2:
             (ta, fa), (tb, fb) = self.frame_hist[-2], self.frame_hist[-1]
             print("        frame period=%.3f ms (%d -> %d)" %
@@ -651,19 +673,31 @@ def run_pyusb(args, rx):
     dev = usb.core.find(idVendor=args.vid, idProduct=args.pid)
     if dev is None:
         raise LibusbError("device not found via pyusb")
-    if dev.is_kernel_driver_active(0):
-        dev.detach_kernel_driver(0)
     dev.set_configuration()
-    usb.util.claim_interface(dev, 0)
+    cfg = dev.get_active_configuration()
     ep_in = ep_out = None
-    for ep in dev.get_active_configuration()[(0, 0)]:
-        if (ep.bmAttributes & 3) == 2:
-            if ep.bEndpointAddress & 0x80:
-                ep_in = ep.bEndpointAddress
-            else:
-                ep_out = ep.bEndpointAddress
-    if ep_in is None:
-        raise LibusbError("no bulk IN endpoint")
+    best = None
+    # FT601 bench 600-mode exposes two interfaces (if0 = EP1 pair, if1 = EP2
+    # pair); the protocol streams on EP 0x82 exactly like the Windows D3XX
+    # pipe, so scan every interface and prefer the one carrying EP2.
+    for intf in cfg:
+        ins = [ep.bEndpointAddress for ep in intf
+               if (ep.bmAttributes & 3) == 2 and (ep.bEndpointAddress & 0x80)]
+        outs = [ep.bEndpointAddress for ep in intf
+                if (ep.bmAttributes & 3) == 2 and not (ep.bEndpointAddress & 0x80)]
+        if not ins:
+            continue
+        score = 2 if 0x82 in ins else 1
+        if best is None or score > best[0]:
+            best = (score, intf.bInterfaceNumber, ins, outs)
+    if best is None:
+        raise LibusbError("no bulk IN endpoint on any interface")
+    _, if_num, ins, outs = best
+    ep_in = 0x82 if 0x82 in ins else ins[0]
+    ep_out = 0x02 if 0x02 in outs else (outs[0] if outs else None)
+    if dev.is_kernel_driver_active(if_num):
+        dev.detach_kernel_driver(if_num)
+    usb.util.claim_interface(dev, if_num)
     rx.setup(args)
     print("opened pyusb: IN=0x%02x OUT=%s" %
           (ep_in, "0x%02x" % ep_out if ep_out is not None else "none"))

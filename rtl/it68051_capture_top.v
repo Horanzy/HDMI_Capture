@@ -44,7 +44,20 @@ module it68051_capture_top #(
     parameter AUTO_FORMAT = 0,   // 0 = fixed IT68051 YUV422 output (default); 1 = auto RGB/444/422
     parameter EN_CMD_PATH = 1,   // 0 = frozen v1: OE_N/RD_N high, no commands
     parameter FIFO_LOG2   = 10,  // 1024 x 128 bit = 16 KiB
-    parameter FT601_OUT_DLY = 160 // output IODELAY steps, nominally 12.5 ps each
+    parameter FT601_OUT_DLY = 160, // output IODELAY steps, nominally 12.5 ps each
+    parameter SELFTEST_HEARTBEAT = 0, // 1 = 1ms status heartbeat, FT601 out echo (bringup build A)
+    parameter SELFTEST_PATTERN   = 0, // 1 = counter-pattern fake source on clk_usb (bringup build B)
+    parameter EN_EDID            = 1, // 0 = skip the EDID-upload phase
+    parameter SKIP_INIT_TABLE    = 0, // 1 = EDID phase only, no register table (bring-up)
+    parameter EDID_FIRST         = 0, // 1 = EDID -> HPD -> table -> EDID (DDC workaround)
+    parameter TABLE_SETTLE_MS    = 100, // delay between the register table and EDID
+    parameter I2C_BUS_FREE_CYCLES = 2000,// bus-free clocks after each I2C STOP (20 us @ 100 MHz)
+    parameter EN_EDID_RB         = 0, // 0 = skip the EDRD readback ops (they NACK:
+                                      //     the SRAM read path is not accessible via 0xA9
+                                      //     on this part; CH341 verified the writes land)
+    parameter OUT_DUAL_PIXEL     = 1  // 1 = EvenOdd dual-pixel TTL output configured at
+                                      //     video service (EVB-aligned, needed for 2K120);
+                                      //     0 = v18 single-pixel output path
 ) (
     // ---- IT68051 video output (dual-pixel DDR) ---------------------------
     input  wire RX_PCLK,
@@ -218,21 +231,24 @@ module it68051_capture_top #(
     // hs_tick_v / htot_ok_v / stable_v feed the USB-domain supervision.
     // (frame_tick_v / htot_pclk_v / de_pclk_v removed: dangling telemetry
     // with no consumer anywhere -- video_stream no longer exports them.)
-    wire hs_tick_v, htot_ok_v, stable_v;
+    wire hs_tick_v, htot_ok_v, stable_v, dim_mismatch_v;
 
     // ===================================================== CDC signals
     reg  [1:0] sync_en_q;
     reg  [1:0] s_x0 [0:11];
     reg  [1:0] s_y0 [0:11];
+    reg  [1:0] s_edew [0:11];
+    reg  [1:0] s_evact [0:11];
     reg  [1:0] s_st [0:15];
     reg  [1:0] s_fmt [0:2];
     wire       stream_en_v;
-    wire [11:0] crop_x0_v, crop_y0_v;
+    wire [11:0] crop_x0_v, crop_y0_v, exp_de_w_v, exp_v_act_v;
     wire [15:0] status_v;
     wire [2:0]  pixel_fmt_v;
 
     wire       stream_en;                 // USB-domain stream gate (init_ctrl)
     wire [11:0] crop_x0, crop_y0;         // USB-domain measured-centre crop (init_ctrl)
+    wire [11:0] exp_de_w, exp_v_act;      // USB-domain expected HActive/4, VActive
     wire [15:0] status_bits;              // USB-domain status (init_ctrl)
     wire [2:0]  pixel_fmt;                // fixed packed-422 fmt 5 or automatic raw format
     wire [2:0]  detected_pixel_fmt;
@@ -244,14 +260,42 @@ module it68051_capture_top #(
     reg [7:0]  act_div;
     reg        act_tog;
     (* keep *) reg [1:0] act_q;
-    reg  [1:0] htot_q, stab_q;
+    reg  [1:0] htot_q, stab_q, dim_mis_q;
     wire       vid_act_edge;
-    wire       htot_ok_u, stab_u;
+    wire       htot_ok_u, stab_u, dim_mismatch_u;
 
     // ===================================================== DDR3 stream FIFO wires
     wire        fifo_wr_en, fifo_wr_full;
     wire [10:0] fifo_free;
     wire [127:0] fifo_wr_data;
+    wire        fifo_wr_clk, fifo_wr_rstn;
+
+    // packet sources: video_stream (normal) vs pattern_stream (selftest B)
+    wire        vs_wr_en;
+    wire [127:0] vs_wr_data;
+    wire        pat_wr_en;
+    wire [127:0] pat_wr_data;
+
+    // FT601 read stream vs u_ddr_rd_fifo read side; the selftest heartbeat
+    // arbiter bridges the two, the normal build wires them 1:1.
+    wire        fifo_rd_en, fifo_rd_valid, fifo_rd_empty;
+    wire [127:0] fifo_rd_data;
+    wire        vrd_en, vrd_valid, vrd_empty;
+    wire [127:0] vrd_data;
+    wire [10:0] vrd_avail_words;
+    wire [15:0] ft_dbg_reject_cnt;
+
+    // selftest telemetry (usb domain unless noted)
+    wire [3:0]  dbg_main_st;
+    wire [4:0]  dbg_step;
+    wire [15:0] dbg_nack_info, dbg_cur_info, dbg_edid_state;
+    wire [4:0]  dbg_nack_step;
+    wire [15:0] dbg_fsm_state;          // park forensics -> heartbeat P5
+    wire [7:0]  dbg_robust_state;       // robust state -> heartbeat P0
+    wire [31:0] cmd_dbg_last_w0, cmd_dbg_last_w1;
+    wire [15:0] cmd_dbg_pkt_cnt, cmd_dbg_magic_cnt;
+    reg  [1:0]  ddr_pll_lock_usync;
+    reg  [1:0]  ddr_throttle_usync;
 
     wire        ddr_src_rd_en, ddr_src_rd_valid, ddr_src_rd_empty;
     wire [127:0] ddr_src_rd_data;
@@ -290,7 +334,7 @@ module it68051_capture_top #(
 
     // ===================================================== I2C wires
     wire        scl_drv_n, sda_drv_n;
-    wire        i2c_busy, i2c_done, i2c_ack_err, i2c_stuck;
+    wire        i2c_busy, i2c_done, i2c_ack_err, i2c_stuck, i2c_bus_rst;
     wire [7:0]  i2c_rx, i2c_tx;
     wire [2:0]  i2c_cmd;
     wire        i2c_ack_mst, i2c_wr;
@@ -311,14 +355,17 @@ module it68051_capture_top #(
             sync_en_q <= 2'b00;
             for (si = 0; si < 12; si = si + 1) begin
                 s_x0[si] <= 2'b00; s_y0[si] <= 2'b00;
+                s_edew[si] <= 2'b00; s_evact[si] <= 2'b00;
             end
             for (si = 0; si < 16; si = si + 1) s_st[si] <= 2'b00;
             for (si = 0; si < 3; si = si + 1) s_fmt[si] <= 2'b00;
         end else begin
             sync_en_q <= {sync_en_q[0], stream_en & ddr_ready_usync[1]};
             for (si = 0; si < 12; si = si + 1) begin
-                s_x0[si] <= {s_x0[si][0], crop_x0[si]};
-                s_y0[si] <= {s_y0[si][0], crop_y0[si]};
+                s_x0[si]    <= {s_x0[si][0],    crop_x0[si]};
+                s_y0[si]    <= {s_y0[si][0],    crop_y0[si]};
+                s_edew[si]  <= {s_edew[si][0],  exp_de_w[si]};
+                s_evact[si] <= {s_evact[si][0], exp_v_act[si]};
             end
             for (si = 0; si < 16; si = si + 1)
                 s_st[si] <= {s_st[si][0], status_bits[si]};
@@ -332,6 +379,8 @@ module it68051_capture_top #(
         for (gi = 0; gi < 12; gi = gi + 1) begin : g_crop
             assign crop_x0_v[gi] = s_x0[gi][1];
             assign crop_y0_v[gi] = s_y0[gi][1];
+            assign exp_de_w_v[gi] = s_edew[gi][1];
+            assign exp_v_act_v[gi] = s_evact[gi][1];
         end
         for (gi = 0; gi < 16; gi = gi + 1) begin : g_st
             assign status_v[gi] = s_st[gi][1];
@@ -352,30 +401,43 @@ module it68051_capture_top #(
         else           ddr_ready_usync <= {ddr_ready_usync[0], ddr_init_done};
     end
 
+    // selftest telemetry into the usb domain (heartbeat consumes these)
+    always @(posedge clk_usb or negedge usb_rstn) begin
+        if (!usb_rstn) begin
+            ddr_pll_lock_usync <= 2'b00;
+            ddr_throttle_usync <= 2'b00;
+        end else begin
+            ddr_pll_lock_usync <= {ddr_pll_lock_usync[0], ddr_pll_lock_sync};
+            ddr_throttle_usync <= {ddr_throttle_usync[0], ddr_throttle_ui};
+        end
+    end
+
     // video -> USB: activity toggle + level telemetry
     always @(posedge clk_vid or negedge vid_rstn) begin
         if (!vid_rstn) begin
             act_div <= 8'd0; act_tog <= 1'b0;
         end else if (hs_tick_v) begin
             act_div <= act_div + 8'd1;
-            if (act_div == 8'd15) begin
+            if (act_div == 8'd3) begin
                 act_div <= 8'd0;
-                act_tog <= ~act_tog;         // toggle every 16 source lines
+                act_tog <= ~act_tog;         // toggle every 4 source lines
             end
         end
     end
     always @(posedge clk_usb or negedge usb_rstn) begin
         if (!usb_rstn) begin
-            act_q <= 2'b00; htot_q <= 2'b00; stab_q <= 2'b00;
+            act_q <= 2'b00; htot_q <= 2'b00; stab_q <= 2'b00; dim_mis_q <= 2'b00;
         end else begin
-            act_q  <= {act_q[0],  act_tog};
-            htot_q <= {htot_q[0], htot_ok_v};
-            stab_q <= {stab_q[0], stable_v};
+            act_q     <= {act_q[0],     act_tog};
+            htot_q    <= {htot_q[0],    htot_ok_v};
+            stab_q    <= {stab_q[0],    stable_v};
+            dim_mis_q <= {dim_mis_q[0], dim_mismatch_v};
         end
     end
-    assign vid_act_edge = act_q[1] ^ act_q[0];
-    assign htot_ok_u    = htot_q[1];
-    assign stab_u       = stab_q[1];
+    assign vid_act_edge   = act_q[1] ^ act_q[0];
+    assign htot_ok_u      = htot_q[1];
+    assign stab_u         = stab_q[1];
+    assign dim_mismatch_u = dim_mis_q[1];
 
     // ===================================================== video capture
     iddr_bus_in u_iddr (
@@ -406,20 +468,52 @@ module it68051_capture_top #(
         .pixel_fmt    (pixel_fmt_v),
         .crop_x0      (crop_x0_v),
         .crop_y0      (crop_y0_v),
+        .exp_de_w     (exp_de_w_v),
+        .exp_v_act    (exp_v_act_v),
         .status_bits  (status_v),
         .hs_tick      (hs_tick_v),
         .htot_ok      (htot_ok_v),
         .stream_stable(stable_v),
-        .wr_en        (fifo_wr_en),
-        .wr_data      (fifo_wr_data),
+        .dim_mismatch (dim_mismatch_v),
+        .wr_en        (vs_wr_en),
+        .wr_data      (vs_wr_data),
         .wr_full      (fifo_wr_full),
         .wr_free_words(fifo_free),
         .ddr_throttle (ddr_throttle_vsync[1])
     );
 
+    // Write-port source select.  In SELFTEST_PATTERN the fake source owns the
+    // port and the FIFO write side moves to clk_usb (pattern is usb-domain and
+    // must run with no RX_PCLK); video_stream stays instantiated for telemetry.
+    generate
+        if (SELFTEST_PATTERN) begin : g_src_pat
+            pattern_stream #(
+                .LINE_CYCLES  (469),   // 2K144 line time at 100 MHz
+                .ACTIVE_LINES (640),
+                .FRAME_LINES  (1480),
+                .LINE_WORDS   (101)
+            ) u_pat (
+                .clk          (clk_usb),
+                .rstn         (usb_rstn),
+                .wr_free_words(fifo_free),
+                .ddr_throttle (ddr_throttle_usync[1]),
+                .status_bits  (status_bits),
+                .wr_en        (fifo_wr_en),
+                .wr_data      (fifo_wr_data)
+            );
+            assign fifo_wr_clk  = clk_usb;
+            assign fifo_wr_rstn = usb_rstn;
+        end else begin : g_src_vid
+            assign fifo_wr_en   = vs_wr_en;
+            assign fifo_wr_data = vs_wr_data;
+            assign fifo_wr_clk  = clk_vid;
+            assign fifo_wr_rstn = vid_rstn;
+        end
+    endgenerate
+
     async_fifo_dc #(.DW(128), .DEPTH_LOG2(FIFO_LOG2)) u_ddr_wr_fifo (
-        .wr_clk       (clk_vid),
-        .wr_rstn      (vid_rstn),
+        .wr_clk       (fifo_wr_clk),
+        .wr_rstn      (fifo_wr_rstn),
         .wr_en        (fifo_wr_en),
         .wr_data      (fifo_wr_data),
         .wr_full      (fifo_wr_full),
@@ -433,19 +527,64 @@ module it68051_capture_top #(
     );
 
     async_fifo_dc #(.DW(128), .DEPTH_LOG2(FIFO_LOG2)) u_ddr_rd_fifo (
-        .wr_clk       (ddr_ui_clk),
-        .wr_rstn      (ddr_ui_rstn),
-        .wr_en        (ddr_dst_wr_en),
-        .wr_data      (ddr_dst_wr_data),
-        .wr_full      (),
-        .wr_free_words(ddr_dst_free),
-        .rd_clk       (clk_usb),
-        .rd_rstn      (usb_rstn),
-        .rd_en        (fifo_rd_en),
-        .rd_data      (fifo_rd_data),
-        .rd_valid     (fifo_rd_valid),
-        .rd_empty     (fifo_rd_empty)
+        .wr_clk        (ddr_ui_clk),
+        .wr_rstn       (ddr_ui_rstn),
+        .wr_en         (ddr_dst_wr_en),
+        .wr_data       (ddr_dst_wr_data),
+        .wr_full       (),
+        .wr_free_words (ddr_dst_free),
+        .rd_clk        (clk_usb),
+        .rd_rstn       (usb_rstn),
+        .rd_en         (vrd_en),
+        .rd_data       (vrd_data),
+        .rd_valid      (vrd_valid),
+        .rd_empty      (vrd_empty),
+        .rd_avail_words(vrd_avail_words)
     );
+
+    // Read-stream source: normal build is a 1:1 splice into the FT601 writer;
+    // SELFTEST_HEARTBEAT inserts the 1 ms status heartbeat between video
+    // packets (and reports the FT601 OUT echo) via the usb-domain arbiter.
+    generate
+        if (SELFTEST_HEARTBEAT) begin : g_hb
+            bringup_heartbeat u_hb (
+                .clk_usb        (clk_usb),
+                .rstn           (usb_rstn),
+                .status_bits    (status_bits),
+                .dbg_main_st    (dbg_main_st),
+                .dbg_step       (dbg_step),
+                .i2c_stuck      (i2c_stuck),
+                .sysrstn_n      (sysrstn_n),
+                .ft601_rstn_n   (ft601_rstn_t9),  // real pad value (T9-owned)
+                .ddr_pll_lock_u (ddr_pll_lock_usync[1]),
+                .init_calib_u   (ddr_ready_usync[1]),
+                .hpd_assert     (hpd_assert),
+                .stream_en      (stream_en),
+                .stab_u         (stab_u),
+                .htot_ok_u      (htot_ok_u),
+                .vid_int_event  (vid_int_event),
+                .cmd_last_w2    ({dbg_cur_info, dbg_nack_info}),
+                .cmd_last_w3    ({11'd0, dbg_nack_step, dbg_edid_state}),
+                .fsm_state      (dbg_fsm_state),
+                .dbg_robust_state(dbg_robust_state),
+                .cmd_pkt_cnt    (cmd_dbg_pkt_cnt),
+                .cmd_magic_cnt  (cmd_dbg_magic_cnt),
+                .vid_rd_en      (vrd_en),
+                .vid_rd_valid   (vrd_valid),
+                .vid_rd_data    (vrd_data),
+                .vid_rd_empty   (vrd_empty),
+                .ft_rd_en       (fifo_rd_en),
+                .ft_rd_valid    (fifo_rd_valid),
+                .ft_rd_data     (fifo_rd_data),
+                .ft_rd_empty    (fifo_rd_empty)
+            );
+        end else begin : g_rd_direct
+            assign vrd_en        = fifo_rd_en;
+            assign fifo_rd_valid = vrd_valid;
+            assign fifo_rd_data  = vrd_data;
+            assign fifo_rd_empty = vrd_empty;
+        end
+    endgenerate
 
     ddr3_line_buffer u_ddr_buffer (
         .clk_ui               (ddr_ui_clk),
@@ -523,18 +662,51 @@ module it68051_capture_top #(
     );
 
     // ===================================================== FT601
+    // Optional 400 MB/s FT601 TX benchmark / 32-bit counter (BFCP cmd 0x10/0x11)
+    wire        cmd_tx_test_en;
+    wire        ft_in_rd_en;
+    reg  [29:0] tx_test_cnt, tx_test_q;
+    reg         tx_test_valid;
+    always @(posedge clk_usb or negedge usb_rstn) begin
+        if (!usb_rstn) begin
+            tx_test_cnt   <= 30'd0;
+            tx_test_q     <= 30'd0;
+            tx_test_valid <= 1'b0;
+        end else if (!cmd_tx_test_en) begin
+            tx_test_cnt   <= 30'd0;
+            tx_test_q     <= 30'd0;
+            tx_test_valid <= 1'b0;
+        end else begin
+            tx_test_valid <= ft_in_rd_en;
+            if (ft_in_rd_en) begin
+                tx_test_q   <= tx_test_cnt;
+                tx_test_cnt <= tx_test_cnt + 30'd1;
+            end
+        end
+    end
+    wire [127:0] tx_test_data = { {tx_test_q, 2'd3}, {tx_test_q, 2'd2},
+                                  {tx_test_q, 2'd1}, {tx_test_q, 2'd0} };
+    assign fifo_rd_en = cmd_tx_test_en ? 1'b0 : ft_in_rd_en;
+    wire         ft_in_valid = cmd_tx_test_en ? tx_test_valid : fifo_rd_valid;
+    wire [127:0] ft_in_data  = cmd_tx_test_en ? tx_test_data  : fifo_rd_data;
+    wire         ft_in_empty = cmd_tx_test_en ? 1'b0          : fifo_rd_empty;
+    wire         ft_in_burst = cmd_tx_test_en ? 1'b1          : (vrd_avail_words >= 11'd256);
+
     ft601_master u_ft601 (
-        .clk_usb      (clk_usb),
-        .rstn         (usb_rstn),
-        .fifo_rd_en   (fifo_rd_en),
-        .fifo_rd_valid(fifo_rd_valid),
-        .fifo_rd_data (fifo_rd_data),
-        .fifo_rd_empty(fifo_rd_empty),
-        .txe_n_pad    (FT601_TXE_N),
-        .cmd_inhibit  (cmd_inhibit),
-        .o_data       (wr_o_data),
-        .o_be         (wr_o_be),
-        .o_wr_n       (wr_o_wr_n)
+        .clk_usb         (clk_usb),
+        .rstn            (usb_rstn),
+        .fifo_rd_en      (ft_in_rd_en),
+        .fifo_rd_valid   (ft_in_valid),
+        .fifo_rd_data    (ft_in_data),
+        .fifo_rd_empty   (ft_in_empty),
+        .fifo_burst_ready(ft_in_burst),
+        .txe_n_pad       (FT601_TXE_N),
+        .cmd_inhibit     (cmd_inhibit),
+        .o_data          (wr_o_data),
+        .o_be            (wr_o_be),
+        .o_wr_n          (wr_o_wr_n),
+        .dbg_reject_cnt  (ft_dbg_reject_cnt),
+        .dbg_reorder_cnt ()
     );
 
     ft601_cmd_rx #(.EN_CMD_PATH(EN_CMD_PATH)) u_cmd (
@@ -545,8 +717,13 @@ module it68051_capture_top #(
         .oe_n            (cmd_oe_n),
         .rd_n            (cmd_rd_n),
         .cmd_soft_rst_req(cmd_soft_rst_req),
+        .cmd_tx_test_en  (cmd_tx_test_en),
         .cmd_active      (cmd_active),
-        .cmd_inhibit     (cmd_inhibit)
+        .cmd_inhibit     (cmd_inhibit),
+        .dbg_last_w0     (cmd_dbg_last_w0),
+        .dbg_last_w1     (cmd_dbg_last_w1),
+        .dbg_pkt_cnt     (cmd_dbg_pkt_cnt),
+        .dbg_magic_cnt   (cmd_dbg_magic_cnt)
     );
 
     // FT601 requires 4.8 ns hold after its rising sampling edge.  The command
@@ -662,9 +839,10 @@ module it68051_capture_top #(
         end
     end
 
-    i2c_master_od #(.CLK_DIV(125)) u_i2c (            // 200 kHz SCL
+    i2c_master_od #(.CLK_DIV(125), .BUS_FREE_CYCLES(I2C_BUS_FREE_CYCLES)) u_i2c (
         .clk      (clk_usb),
         .rstn     (usb_rstn),
+        .bus_reset(i2c_bus_rst),
         .scl_drv_n(scl_drv_n),
         .sda_drv_n(sda_drv_n),
         .scl_in   (scl_qq),
@@ -680,7 +858,7 @@ module it68051_capture_top #(
         .scl_stuck(i2c_stuck)
     );
 
-    it68051_init_rom #(.DEPTH(221)) u_rom (
+    it68051_init_rom_plain #(.DEPTH(229)) u_rom (
         .clk   (clk_usb),
         .raddr (rom_raddr),
         .rdata (rom_rdata)
@@ -700,9 +878,13 @@ module it68051_capture_top #(
 
     init_ctrl #(
         .AUTO_FORMAT    (AUTO_FORMAT),
-        .EN_EDID        (1),
-        .EN_EDID_RB     (1),
-        .EDID_SCR_DEPTH (528)
+        .EN_EDID        (EN_EDID),
+        .EN_EDID_RB     (EN_EDID_RB),
+        .SKIP_INIT_TABLE(SKIP_INIT_TABLE),
+        .EDID_FIRST     (EDID_FIRST),
+        .TABLE_SETTLE_MS(TABLE_SETTLE_MS),
+        .EDID_SCR_DEPTH (528),
+        .OUT_DUAL_PIXEL (OUT_DUAL_PIXEL)
     ) u_ctrl (
         .clk_usb         (clk_usb),
         .rstn            (usb_rstn),
@@ -724,22 +906,44 @@ module it68051_capture_top #(
         .vid_act_edge    (vid_act_edge),
         .vid_htot_ok     (htot_ok_u),
         .vid_stable      (stab_u),
+        .vid_dim_mismatch(dim_mismatch_u),
         .vid_int_event   (vid_int_event),
         .sysrstn_n       (sysrstn_n),
         .hpd_assert      (hpd_assert),
-        .ft601_rstn_n    (ft601_rstn_n),
+        .ft601_rstn_n    (),               // unused: FT601 reset is T9-owned now
         .stream_en       (stream_en),
         .pixel_fmt       (detected_pixel_fmt),
         .crop_x0         (crop_x0),
         .crop_y0         (crop_y0),
+        .exp_de_w        (exp_de_w),
+        .exp_v_act       (exp_v_act),
+        .i2c_bus_rst     (i2c_bus_rst),
         .status_bits     (status_bits),
         .cmd_soft_rst_req(cmd_soft_rst_req),
-        .cmd_soft_rst    (cmd_soft_rst)
+        .cmd_soft_rst    (cmd_soft_rst),
+        .dbg_main_st     (dbg_main_st),
+        .dbg_step        (dbg_step),
+        .dbg_nack_info   (dbg_nack_info),
+        .dbg_cur_info    (dbg_cur_info),
+        .dbg_edid_state  (dbg_edid_state),
+        .dbg_nack_step   (dbg_nack_step),
+        .dbg_fsm_state   (dbg_fsm_state),
+        .dbg_robust_state(dbg_robust_state)
     );
 
     assign it68051_sysrstn = sysrstn_n;
     assign it68051_hpd     = hpd_assert ? 1'b0 : 1'b1;   // LOW = HPD valid
-    assign FT601_RESET_N = ft601_rstn_n;
+
+    // FT601 reset is owned by the always-on T9 domain and self-releases after
+    // 1 ms, never by clk_usb: the clk_usb-side reset deadlocked -- the FSM held
+    // FT601 in reset while waiting for FT601's own CLKOUT to tick the POR, and
+    // CLKOUT stops while FT601 is in reset.  With FT601 kept alive, clk_usb
+    // returns within ~10 ms of power-up, usb_rstn releases, and init_ctrl runs.
+    reg [15:0] ft601_por_t9 = 16'hC350;                  // 50_000 = 1 ms @ 50 MHz
+    wire       ft601_rstn_t9 = (ft601_por_t9 == 16'd0);
+    always @(posedge DDR3_CLK_50M)
+        if (!ft601_rstn_t9) ft601_por_t9 <= ft601_por_t9 - 16'd1;
+    assign FT601_RESET_N = ft601_rstn_t9;
 
     // inputs present on the board but unused by v1 logic (kept for bring-up
     // probes; the ports stay so the .cst pin locations remain valid)
