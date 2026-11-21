@@ -1,6 +1,6 @@
-# Gowin EDA generated artifacts (project is created in-place per AGENTS.md §6)
-impl/
-runs/
+# Gowin EDA generated artifacts (depth-agnostic for fpga/gowin/ and root)
+**/impl/
+**/runs/
 project/
 *.fs
 *.bit
@@ -12,24 +12,26 @@ project/
 *.html
 *.log
 *.jo
-.user
-*.gprj.user
+**/.user
+**/*.gprj.user
 *~
 
-__pycache__/
+**/__pycache__/
 *.pyc
 .DS_Store
-ip/ipgen/
-ip/ddr3_memory_interface/temp/
-tb/*.vvp
+fpga/ip/ipgen/
+fpga/ip/ddr3_memory_interface/temp/
+fpga/tb/*.vvp
+fpga/tb/out/
 
-# 重型参考资料PDF不入git（磁盘保留，来源见 docs/refs/README.md）
+# 重型参考资料PDF与本地DLL不入git
 docs/refs/datasheets/*.pdf
+host/*.dll
 
-# 本地抓图/二进制转储/上位机DLL/仿真编译产物
+# 本地抓图/二进制转储
 /*.png
 /*.bmp
 /*.bin
 /*.pkl
-sw/*.dll
-tb/out/
+host/*.png
+host/*.bin

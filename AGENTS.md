@@ -5,8 +5,8 @@
 当前 `main` 已切换为 **`v1.0`（`v34`）DDR3 + 自主冷启 + 强健模式切换固件**
 （替代原无 DDR3 基线 `32917c8`）。
 
-- **当前 `v1.0` 比特流**：`hdmi_capture_v1.0.fs`（由 `test_selftest.gprj` /
-  `it68051_capture_top_selftest.v` 生成，与 `bringup_v34_robust.fs` 同一 SHA256
+- **当前 `v1.0` 比特流**：`hdmi_capture_v1.0.fs`（由 `fpga/gowin/hdmi_capture_selftest.gprj` /
+  `fpga/rtl/it68051_capture_top_selftest.v` 生成，与 `bringup_v34_robust.fs` 同一 SHA256
   `89AB0003E6860606F155FA1E52AC64289F6E6C777FE0E834A8D88DD6E7D869E6`，0 setup /
   0 hold）。
 - **板级已测项**：纯自主冷启（无 CH341 干预）、2K120 持续吞吐
@@ -57,7 +57,7 @@ IT68051 FullBusDDR -> iddr_bus_in -> video_stream
   PHY 1:4 分频得到 100MHz UI。
 - 只使用 GW5A-25 官方**变体 B**外引 MD 总线 PLL wrapper。禁止恢复含内部
   `PLL_INIT` 的变体 A；MD 总线只能有一个驱动者。
-- 加密 `ip/pll_mDRP_intf.v` 的实际端口为
+- 加密 `fpga/ip/pll_mDRP_intf.v` 的实际端口为
   `clk/rst_n/pll_lock/wr/mdrp_inc/mdrp_op/mdrp_wdata/mdrp_rdata`。以该文件
   端口为源，不要照抄只有 `pll_stop/mdrdo` 等旧说明。
 - `pll_stop` 从 PHY 域进 50MHz 域先过两级同步；同步 stop 的相对边沿产生
@@ -66,28 +66,28 @@ IT68051 FullBusDDR -> iddr_bus_in -> video_stream
 - `pll_mDRP_intf.rst_n` 固定为 1，PLL wrapper `reset` 固定为 0，与官方
   参考流程一致。
 - PLL wrapper 和 `.ipc` 是已核对资产。Gowin 1.9.11.03 对旧 `.ipc` 的
-  `read_ipc` 会崩溃，`ip/gen_ips.tcl` 只重新生成 DDR PHY，禁止自动覆盖 PLL。
+  `read_ipc` 会崩溃，`fpga/ip/gen_ips.tcl` 只重新生成 DDR PHY，禁止自动覆盖 PLL。
 
 ### DDR PHY 与缓冲
 
 - DDR3-800：`Memory_Clock=400MHz`、1:4、x16、BL8、128bit 用户字。
 - 每次用户命令搬一个 16B 字，DDR 地址步进 `+8`；不要退回每字等读返回的
   旧 FSM，那会把双向吞吐限制在约 200MB/s。
-- DDR 球位以 `constr/capture.cst` 的 ACG525 DDR3 段和已核对的 ACG525
+- DDR 球位以 `fpga/constr/capture.cst` 的 ACG525 DDR3 段和已核对的 ACG525
   `DDR3.csv` 为准：单端 `SSTL15_I`、差分 `SSTL15D_I`。不要再引用早期错误
   球位。Gowin IDE 同时只支持一个 cst，所有物理约束统一在
-  `constr/capture.cst`，不要再拆出独立的 DDR cst 文件。
+  `fpga/constr/capture.cst`，不要再拆出独立的 DDR cst 文件。
 - UI 域复位释放必须经 `ddr_ui_rst_sync`，不能直接把 USB 域释放当 UI 异步复位。
 
 ### 时序与构建
 
 - 实际硬件时钟固定为视频不超过 148.5MHz、T9/PLL/DDR/UI=50/400/100MHz。
-- `constr/timing.sdc` 有意过约束为视频 150.602MHz、T9 52.499MHz
+- `fpga/constr/timing.sdc` 有意过约束为视频 150.602MHz、T9 52.499MHz
 （派生 UI 104.998MHz），用于给优化器留余量。它是优化目标，不是硬件超频。
 - 板级 I/O 数值是估算约束，不是叠层/长度 signoff。
-- `run_pnr.tcl` 必须显式固定 `place_option=0`、`route_option=0` 和
+- `fpga/gowin/run_pnr.tcl` 必须显式固定 `place_option=0`、`route_option=0` 和
   `correct_hold_violation=1`，避免复用上一次试验的工程状态。
-- 当前 `test_selftest.gprj`（`v1.0`）结果：0 setup / 0 hold，最差 `+0.003ns/+0.143ns`，
+- 当前 `hdmi_capture_selftest.gprj`（`v1.0`）结果：0 setup / 0 hold，最差 `+0.003ns/+0.143ns`，
   实际 Fmax 视频 `150.665MHz`、UI `105.463MHz`、USB `106.180MHz`。不得把该余量
   当成硬件实测极限。
 
@@ -96,7 +96,7 @@ IT68051 FullBusDDR -> iddr_bus_in -> video_stream
 后续只修改 `C:\Users\i1761\Documents\hdmi_capture`。
 `hdmi_capture_auto_test` 是隔离实验/参考资料区，Gowin 生成目录不是权威源码。
 
-### RTL
+### RTL（`fpga/rtl/`）
 
 - `it68051_capture_top.v` / `it68051_capture_top_selftest.v`：顶层（与带 1 ms 停流诊断心跳的 selftest 包装顶层）、DCE、复位、CDC、FT601、DDR/mDRP 接线。
 - `iddr_bus_in.v`：60bit DDR 输入；默认 YUV422 有 20 个 NC 通道。
@@ -111,54 +111,54 @@ IT68051 FullBusDDR -> iddr_bus_in -> video_stream
   `RegVidSRAMRst` 脉冲、`0x22 RegVdoRst` 脉冲、重配 `0x64` / `1C4=0x40` /
   `1C9=0x22` / `0x4F`、之后才释放 tri-state）；
   不要把 `0xC0/0xBD/0x64` 写回 EDID 脚本或初始化表里提前执行。
-- `rtl/edid_init.v` 是 `sw/gen_edid_init_rtl.py` 从
-  `sw/edid_lt2k120_final.json` 生成的产物，不要手改；脚本尾部以
+- `fpga/rtl/edid_init.v` 是 `fpga/edid/gen_edid_init_rtl.py` 从
+  `fpga/edid/edid_lt2k120_final.json` 生成的产物，不要手改；脚本尾部以
   `0x1C5=0xFF/0x1C6=0xFF`（视频 IO 三态）收尾，对应 EVB WaitSync 行为。
 - `ft601_master.v`、`ft601_cmd_rx.v`、`i2c_master_od.v`、`bringup_heartbeat.v`、`pattern_stream.v`：主机链路、板级控制与可选自检诊断模块。
 
-### IP（全部保留，不要当垃圾删）
+### IP（`fpga/ip/`，全部保留，不要当垃圾删）
 
-- `ip/gowin_pll_ddr3/gowin_pll_ddr3.v`：变体 B 外引 MD wrapper；
+- `fpga/ip/gowin_pll_ddr3/gowin_pll_ddr3.v`：变体 B 外引 MD wrapper；
   `PLLA_inst` 直接位于该层，SDC 路径是 `u_ddr_pll/PLLA_inst/...`。
-- `ip/gowin_pll_ddr3/gowin_pll_ddr3.ipc`、`gowin_pll_ddr3_tmp.v`：
+- `fpga/ip/gowin_pll_ddr3/gowin_pll_ddr3.ipc`、`gowin_pll_ddr3_tmp.v`：
   已核对参数和例化模板。
-- `ip/pll_mDRP_intf.v`：官方加密 mDRP 适配器，可综合。
-- `ip/ddr3_memory_interface/`：DDR PHY `.ipc`、生成 `.v`、`*_tmp.v` 和
+- `fpga/ip/pll_mDRP_intf.v`：官方加密 mDRP 适配器，可综合。
+- `fpga/ip/ddr3_memory_interface/`：DDR PHY `.ipc`、生成 `.v`、`*_tmp.v` 和
   `.vo` 仿真网表。当前工具生成不稳定，已提交的是权威副本。
 - 已删除的 `pll_init.v`、`gowin_pll_ddr3_mod.v`、`_mod_tmp.v`、
-  `gowin_pll_ddr3.mod` 属于变体 A，不要从旧工程恢复或重新加入 `test.gprj`。
+  `gowin_pll_ddr3.mod` 属于变体 A，不要从旧工程恢复或重新加入工程。
 
-### 约束与构建
+### 约束与构建（`fpga/constr/` & `fpga/gowin/`）
 
-- `constr/capture.cst`（含全部 IO 与 ACG525 DDR3 球位）、`constr/timing.sdc`、`constr/timing_selftest.sdc`
-- `test.gprj` / `test_selftest.gprj`：当前 RTL 加 `ip/pll_mDRP_intf.v`、新 PLL wrapper、DDR PHY
+- `fpga/constr/capture.cst`（含全部 IO 与 ACG525 DDR3 球位）、`fpga/constr/timing.sdc`、`fpga/constr/timing_selftest.sdc`
+- `fpga/gowin/hdmi_capture.gprj` / `fpga/gowin/hdmi_capture_selftest.gprj`：当前 RTL 加 `fpga/ip/pll_mDRP_intf.v`、新 PLL wrapper、DDR PHY
   和约束文件；不得引用已删除的变体 A 文件。
-- `run_flow.py`、`run_syn.tcl`、`run_pnr.tcl`、`run_pnr_selftest.tcl`：隔离运行、超时/停滞处理；
+- `fpga/gowin/run_flow.py`、`run_syn.tcl`、`run_pnr.tcl`、`run_pnr_selftest.tcl`：隔离运行、超时/停滞处理；
   P&R 前强制重新综合并固定选定策略。
 
 ```powershell
-python run_flow.py --name bringup_v34 --tcl run_pnr_selftest.tcl --timeout 240 --stall 60
+python fpga/gowin/run_flow.py --name release_v1 --tcl run_pnr_selftest.tcl --timeout 240 --stall 60
 ```
 
-### 主机、测试与 EDID
+### 主机、测试与 EDID（`host/`、`fpga/tb/`、`fpga/edid/`）
 
-- `sw/linux_rx.py`、`sw/test_linux_rx.py`：六格式、任意分包、完整帧校验。
-- `sw/win_v31_verify.py`、`sw/pixmode_status.py`、`sw/it68051_probe.py`、`sw/gen_edid_init_rtl.py`、`sw/edid_lt2k120_final.json`：Windows 实测、只读 I2C 诊断与 EDID 生成。
-- `tb/ddr3_line_buffer_tb.v`、`tb/ddr3_line_buffer_throughput_tb.v`、`tb/ddr3_line_buffer_latency_tb.v`、`tb/ft601_cmd_dbg_tb.v`、`tb/i2c_master_od_tb.v`、`tb/bringup_heartbeat_tb.v`、`tb/heartbeat_arbiter_tb.v`、`tb/pattern_stream_tb.v`。
-- `model/check_packed422.py`、`model/check_csc_rom.py`、`edid/verify_edid.py`。
+- `host/linux_rx.py`、`host/test_linux_rx.py`：六格式、任意分包、完整帧校验。
+- `host/win_capture.py`、`host/tools/pixmode_status.py`、`host/tools/it68051_probe.py`：Windows 实测与只读 I2C 诊断。
+- `fpga/edid/gen_edid_init_rtl.py`、`fpga/edid/edid_lt2k120_final.json`、`fpga/edid/verify_edid.py`：EDID 生成与校验。
+- `fpga/tb/`：`ddr3_line_buffer_tb.v`、`ddr3_line_buffer_throughput_tb.v`、`ddr3_line_buffer_latency_tb.v`、`ft601_cmd_dbg_tb.v`、`i2c_master_od_tb.v`、`bringup_heartbeat_tb.v`、`heartbeat_arbiter_tb.v`、`pattern_stream_tb.v`、`check_packed422.py`、`check_csc_rom.py`。
 
 ```powershell
-python sw/test_linux_rx.py
-python model/check_packed422.py
-python model/check_csc_rom.py
-python edid/verify_edid.py
+python host/test_linux_rx.py
+python fpga/tb/check_packed422.py
+python fpga/tb/check_csc_rom.py
+python fpga/edid/verify_edid.py
 ```
 
 ## 验证边界与证据
 
-`validation/README.md` 是目录索引。当前选定是
-`validation/ddr3_mdrp_over5/`；`ddr3_mdrp_release/` 是原始约束基线；
-`packed422_board_est/` 只属于 `main` 基线。
+`docs/validation/README.md` 是目录索引。当前选定是
+`docs/validation/ddr3_mdrp_over5/`；`ddr3_mdrp_release/` 是原始约束基线；
+`packed422_board_est/` 只属于早期基线。
 
 通用缓冲仿真和 P&R 通过不等于真实 DDR 校准、DRAM 总线效率、USB 持续
 吞吐或端到端延迟通过。`result.json` 的 `passed` 只表示工具流程跑完。

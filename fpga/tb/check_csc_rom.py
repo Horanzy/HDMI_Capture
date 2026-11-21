@@ -3,9 +3,9 @@
 import re
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 REFERENCE = ROOT / "docs" / "refs" / "evb_src" / "iTE6805_CSC_Table.h"
-ROM = ROOT / "rtl" / "csc_matrix_rom.v"
+ROM = ROOT / "fpga" / "rtl" / "csc_matrix_rom.v"
 
 NAMES = [
     "bCSCMtx_RGB2YUV_ITU601_16_235",

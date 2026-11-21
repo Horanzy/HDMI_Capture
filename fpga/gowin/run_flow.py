@@ -28,13 +28,14 @@ def main():
     args = parser.parse_args()
 
     if args.sdc:
-        shutil.copy2(Path(args.sdc), ROOT / "src" / "timing.sdc")
+        shutil.copy2(Path(args.sdc), ROOT.parent / "constr" / "timing.sdc")
 
+    proj = "hdmi_capture_selftest" if "selftest" in args.tcl else "hdmi_capture"
     run_dir = ROOT / "runs" / args.name
     run_dir.mkdir(parents=True, exist_ok=True)
     stdout_path = run_dir / "console.txt"
-    pnr_log = ROOT / "impl" / "pnr" / "test.log"
-    if args.tcl == "run_pnr.tcl" and pnr_log.exists():
+    pnr_log = ROOT / "impl" / "pnr" / f"{proj}.log"
+    if args.tcl in ("run_pnr.tcl", "run_pnr_selftest.tcl") and pnr_log.exists():
         pnr_log.unlink()
 
     started = time.monotonic()
@@ -59,7 +60,7 @@ def main():
                     last_change = now
                 text = pnr_log.read_text(encoding="utf-8", errors="replace")
                 if (
-                    args.tcl == "run_pnr.tcl"
+                    args.tcl in ("run_pnr.tcl", "run_pnr_selftest.tcl")
                     and "Physical Constraint parsed completed" in text
                     and "Placement" not in text
                     and now - last_change >= args.stall
@@ -84,18 +85,19 @@ def main():
 
     elapsed = time.monotonic() - started
     for name in (
-        "test.log",
+        f"{proj}.log",
         "cmd.do",
-        "test.tr.html",
-        "test_tr_content.html",
-        "test.rpt.txt",
-        "test.timing_paths",
+        f"{proj}.tr.html",
+        f"{proj}_tr_content.html",
+        f"{proj}.rpt.txt",
+        f"{proj}.timing_paths",
+        f"{proj}.tr",
     ):
         src = ROOT / "impl" / "pnr" / name
         if src.exists():
             shutil.copy2(src, run_dir / name)
     if pnr_log.exists():
-        shutil.copy2(pnr_log, run_dir / "test.log")
+        shutil.copy2(pnr_log, run_dir / f"{proj}.log")
     summary = {
         "name": args.name,
         "result": result,
