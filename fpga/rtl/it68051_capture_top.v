@@ -201,10 +201,13 @@ module it68051_capture_top #(
     // ===================================================== reset generators
     (* keep *) reg [11:0] por_vid = 12'hFFF;
     (* keep *) reg [11:0] por_usb = 12'hFFF;
-    wire vid_rstn = (por_vid == 12'h0);
-    wire usb_rstn = (por_usb == 12'h0);
-    always @(posedge clk_vid) if (!vid_rstn) por_vid <= por_vid - 12'd1;
-    always @(posedge clk_usb) if (!usb_rstn) por_usb <= por_usb - 12'd1;
+    (* keep *) reg [11:0] por_ctrl = 12'hFFF;
+    wire vid_rstn  = (por_vid == 12'h0);
+    wire usb_rstn  = (por_usb == 12'h0);
+    wire ctrl_rstn = (por_ctrl == 12'h0);
+    always @(posedge clk_vid)      if (!vid_rstn)  por_vid  <= por_vid  - 12'd1;
+    always @(posedge clk_usb)      if (!usb_rstn)  por_usb  <= por_usb  - 12'd1;
+    always @(posedge DDR3_CLK_50M) if (!ctrl_rstn) por_ctrl <= por_ctrl - 12'd1;
 
     // The USB POR is safe for asynchronous assertion in the DDR UI domain,
     // but release must be synchronized to clk_out before resetting UI logic.
@@ -292,6 +295,8 @@ module it68051_capture_top #(
     wire [4:0]  dbg_nack_step;
     wire [15:0] dbg_fsm_state;          // park forensics -> heartbeat P5
     wire [7:0]  dbg_robust_state;       // robust state -> heartbeat P0
+    wire [15:0] dbg_reg16_17;           // {reg16h, reg17h} -> heartbeat P6
+    wire [10:0] dbg_reg18_e5;           // {reg18h, reg7e5_q} -> heartbeat P4
     wire [31:0] cmd_dbg_last_w0, cmd_dbg_last_w1;
     wire [15:0] cmd_dbg_pkt_cnt, cmd_dbg_magic_cnt;
     reg  [1:0]  ddr_pll_lock_usync;
@@ -424,8 +429,8 @@ module it68051_capture_top #(
             end
         end
     end
-    always @(posedge clk_usb or negedge usb_rstn) begin
-        if (!usb_rstn) begin
+    always @(posedge DDR3_CLK_50M or negedge ctrl_rstn) begin
+        if (!ctrl_rstn) begin
             act_q <= 2'b00; htot_q <= 2'b00; stab_q <= 2'b00; dim_mis_q <= 2'b00;
         end else begin
             act_q     <= {act_q[0],     act_tog};
@@ -438,6 +443,19 @@ module it68051_capture_top #(
     assign htot_ok_u      = htot_q[1];
     assign stab_u         = stab_q[1];
     assign dim_mismatch_u = dim_mis_q[1];
+
+    // CDC for cmd_soft_rst_req: clk_usb 1-cycle pulse -> DDR3_CLK_50M 1-cycle pulse
+    reg       soft_rst_tog_u;
+    reg [2:0] soft_rst_sync_50m;
+    always @(posedge clk_usb or negedge usb_rstn) begin
+        if (!usb_rstn)             soft_rst_tog_u <= 1'b0;
+        else if (cmd_soft_rst_req) soft_rst_tog_u <= ~soft_rst_tog_u;
+    end
+    always @(posedge DDR3_CLK_50M or negedge ctrl_rstn) begin
+        if (!ctrl_rstn) soft_rst_sync_50m <= 3'b000;
+        else            soft_rst_sync_50m <= {soft_rst_sync_50m[1:0], soft_rst_tog_u};
+    end
+    wire cmd_soft_rst_req_50m = soft_rst_sync_50m[2] ^ soft_rst_sync_50m[1];
 
     // ===================================================== video capture
     iddr_bus_in u_iddr (
@@ -564,11 +582,11 @@ module it68051_capture_top #(
                 .htot_ok_u      (htot_ok_u),
                 .vid_int_event  (vid_int_event),
                 .cmd_last_w2    ({dbg_cur_info, dbg_nack_info}),
-                .cmd_last_w3    ({11'd0, dbg_nack_step, dbg_edid_state}),
+                .cmd_last_w3    ({dbg_reg18_e5, dbg_nack_step, dbg_edid_state}),
                 .fsm_state      (dbg_fsm_state),
                 .dbg_robust_state(dbg_robust_state),
                 .cmd_pkt_cnt    (cmd_dbg_pkt_cnt),
-                .cmd_magic_cnt  (cmd_dbg_magic_cnt),
+                .cmd_magic_cnt  (dbg_reg16_17),
                 .vid_rd_en      (vrd_en),
                 .vid_rd_valid   (vrd_valid),
                 .vid_rd_data    (vrd_data),
@@ -829,9 +847,9 @@ module it68051_capture_top #(
     assign it68051_pcscl = scl_drv_n ? 1'bz : 1'b0;
     assign it68051_pcsda = sda_drv_n ? 1'bz : 1'b0;
 
-    reg scl_q, sda_q, scl_qq, sda_qq;      // 2FF pad feedback sync
-    always @(posedge clk_usb or negedge usb_rstn) begin
-        if (!usb_rstn) begin
+    reg scl_q, sda_q, scl_qq, sda_qq;      // 2FF pad feedback sync (50 MHz control domain)
+    always @(posedge DDR3_CLK_50M or negedge ctrl_rstn) begin
+        if (!ctrl_rstn) begin
             scl_q <= 1'b1; sda_q <= 1'b1; scl_qq <= 1'b1; sda_qq <= 1'b1;
         end else begin
             scl_q <= scl_in;  scl_qq <= scl_q;
@@ -839,9 +857,9 @@ module it68051_capture_top #(
         end
     end
 
-    i2c_master_od #(.CLK_DIV(125), .BUS_FREE_CYCLES(I2C_BUS_FREE_CYCLES)) u_i2c (
-        .clk      (clk_usb),
-        .rstn     (usb_rstn),
+    i2c_master_od #(.CLK_DIV(63), .BUS_FREE_CYCLES(I2C_BUS_FREE_CYCLES >> 1)) u_i2c (
+        .clk      (DDR3_CLK_50M),
+        .rstn     (ctrl_rstn),
         .bus_reset(i2c_bus_rst),
         .scl_drv_n(scl_drv_n),
         .sda_drv_n(sda_drv_n),
@@ -859,7 +877,7 @@ module it68051_capture_top #(
     );
 
     it68051_init_rom_plain #(.DEPTH(229)) u_rom (
-        .clk   (clk_usb),
+        .clk   (DDR3_CLK_50M),
         .raddr (rom_raddr),
         .rdata (rom_rdata)
     );
@@ -868,8 +886,8 @@ module it68051_capture_top #(
     // from fpga_fw/edid/edid_2k144.bin; SCRIPT_DEPTH must match the
     // EDID_SCR_DEPTH parameter of u_ctrl)
     edid_init #(.EDID_DEPTH(256), .SCRIPT_DEPTH(528)) u_edid (
-        .clk      (clk_usb),
-        .rstn     (usb_rstn),
+        .clk      (DDR3_CLK_50M),
+        .rstn     (ctrl_rstn),
         .scr_raddr(scr_raddr),
         .scr_rdata(scr_rdata),
         .byte_addr(edid_baddr),
@@ -884,10 +902,12 @@ module it68051_capture_top #(
         .EDID_FIRST     (EDID_FIRST),
         .TABLE_SETTLE_MS(TABLE_SETTLE_MS),
         .EDID_SCR_DEPTH (528),
-        .OUT_DUAL_PIXEL (OUT_DUAL_PIXEL)
+        .OUT_DUAL_PIXEL (OUT_DUAL_PIXEL),
+        .TICK_MS_MAX    (17'd49_999),
+        .ALIVE_TIMEOUT  (21'd1_999_999)
     ) u_ctrl (
-        .clk_usb         (clk_usb),
-        .rstn            (usb_rstn),
+        .clk_usb         (DDR3_CLK_50M),
+        .rstn            (ctrl_rstn),
         .i2c_cmd         (i2c_cmd),
         .i2c_ack_mst     (i2c_ack_mst),
         .i2c_tx          (i2c_tx),
@@ -919,7 +939,7 @@ module it68051_capture_top #(
         .exp_v_act       (exp_v_act),
         .i2c_bus_rst     (i2c_bus_rst),
         .status_bits     (status_bits),
-        .cmd_soft_rst_req(cmd_soft_rst_req),
+        .cmd_soft_rst_req(cmd_soft_rst_req_50m),
         .cmd_soft_rst    (cmd_soft_rst),
         .dbg_main_st     (dbg_main_st),
         .dbg_step        (dbg_step),
@@ -928,7 +948,9 @@ module it68051_capture_top #(
         .dbg_edid_state  (dbg_edid_state),
         .dbg_nack_step   (dbg_nack_step),
         .dbg_fsm_state   (dbg_fsm_state),
-        .dbg_robust_state(dbg_robust_state)
+        .dbg_robust_state(dbg_robust_state),
+        .dbg_reg16_17    (dbg_reg16_17),
+        .dbg_reg18_e5    (dbg_reg18_e5)
     );
 
     assign it68051_sysrstn = sysrstn_n;
@@ -953,8 +975,8 @@ module it68051_capture_top #(
     // second source event that arrives while INT# remains asserted; the
     // controller clears 0x10/0x11/0x12 before returning to M_ONLINE.
     assign vid_int_event = ~int_q[2];
-    always @(posedge clk_usb or negedge usb_rstn) begin
-        if (!usb_rstn) int_q <= 3'b111;
+    always @(posedge DDR3_CLK_50M or negedge ctrl_rstn) begin
+        if (!ctrl_rstn) int_q <= 3'b111;
         else int_q <= {int_q[1:0], it68051_int};
     end
     always @(posedge clk_usb) begin

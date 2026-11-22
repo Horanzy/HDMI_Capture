@@ -2,17 +2,19 @@
 
 ## 分支状态
 
-当前 `main` 已切换为 **`v1.0`（`v34`）DDR3 + 自主冷启 + 强健模式切换固件**
-（替代原无 DDR3 基线 `32917c8`）。
+当前 `main` 已更新为 **`v1_50m_final2`（50 MHz 独立控制面 + SAREQ/温度计 EQ + DDR3 环形缓冲）**。
 
-- **当前 `v1.0` 比特流**：`hdmi_capture_v1.0.fs`（由 `fpga/gowin/hdmi_capture_selftest.gprj` /
-  `fpga/rtl/it68051_capture_top_selftest.v` 生成，与 `bringup_v34_robust.fs` 同一 SHA256
-  `89AB0003E6860606F155FA1E52AC64289F6E6C777FE0E834A8D88DD6E7D869E6`，0 setup /
-  0 hold）。
-- **板级已测项**：纯自主冷启（无 CH341 干预）、2K120 持续吞吐
-  `124.63–124.75 MB/s`（`64/64` 完整帧、0 丢行）、高强度分辨率/刷新率来回
-  切换自动恢复、FT601 `--txtest` `337.02 MB/s` 全 32-bit 零误码、2K120 抓图
-  画质与居中裁剪确认。
+- **当前验证比特流**：`v1_50m_final2`（由 `fpga/gowin/hdmi_capture_selftest.gprj` /
+  `fpga/rtl/it68051_capture_top_selftest.v` 生成，0 setup / 0 hold 违例，
+  `clk_vid=151.240 MHz` 最差 `+0.028 ns`、`clk_usb=100.477 MHz`、
+  `ddr_ui_clk=105.441 MHz`、`ddr50_clk=90.979 MHz`）。
+- **板级已测项**：
+  - **Windows**（2K120 8bit RGB）：普通线直连 `124.52 MB/s`（0 丢行，相邻静止帧 `diff_words=0`）、
+    HDMI 2.1 线直连 `124.32 MB/s`（0 丢行）、一分二分配器 `124.28 MB/s`（0 丢行）；
+  - **Jetson Linux ARM64**（官方 FTDI D3XX 1.1.8 异步队列）：HDMI 直连 3 分钟长测 `124.11 MB/s`
+    （`22.340 GB / 180 s`，`drop_events=0`）；新的一分二分配器 5 分钟长测 `124.11 MB/s`
+    （`37.235 GB / 300 s`，`drop_events=0`）；
+  - **FT601 `--txtest`**：`338.16 MB/s` 全 32-bit 零误码。
 - **未覆盖的正式 signoff 项**：非 2K 分辨率静态单帧居中/色条核对、2K144 实板
   长跑、HDMI 物理拔插与端到端延迟标定。
 
@@ -41,10 +43,13 @@ IT68051 FullBusDDR -> iddr_bus_in -> video_stream
   - `video_stream`：`after_vs` 屏蔽 VBlank `htot` 污染、移除奇偶误杀、`dim_mismatch`
     实时比对 `exp_de_w`/`exp_v_act` 检测任意宽高/缩小切换、行中途断流零填充
     补齐 101 字原子包。
-  - `init_ctrl`：失锁必清 `detect_done`、9 档 HDMI 2.0 EQ 循环（`6→7→8→9→5→4→3→2→1`）、
+  - `init_ctrl`：运行在板载 50 MHz 晶振域（脱离 FT601 100 MHz 时钟），失锁必清 `detect_done`；
+    0–1 档先跑芯片自带分通道硬件 SAREQ（DFE 开/关），2–15 档兜底官方 14 档反向温度计手动 EQ
+    （`0xFF -> 0xFE -> 0xBF -> ... -> 0x83`，400 ms/档）+ `0x7E5[4:2]` 自动翻转、
     HDMI 1.4/拔线恢复（`722/727..729/7E5/02B`）、`0x22` 后重建 Even-Odd `0x64` /
-    `1C4=0x40` / `1C9=0x22` / `0x4F` 解除 AVMute；有 5V 输入时 1.5 s 保 HPD
-    Port-1 软复位、3.5 s（无时钟 6.0 s 单次）升级至 `M_RST_LO` 硬件全复位。
+    `1C4=0x40` / `1C9=0x22` / `0x4F` 解除 AVMute；有 5V 与时钟时不再周期性拉低 HPD 导致 PC 闪屏，
+    仅 7.5 s 保 HPD 软复位（无时钟 6.0 s 单次升级至 `M_RST_LO`）；`ALIVE_TIMEOUT=40 ms`、
+    `STREAM_LOST_MS=200 ms` 容忍分配器 20 ms 级瞬断而不重扫。
   - `ft601_master` / `ft601_cmd_rx`：TXE 拒收零丢字重绕、4 KB 突发、`S_BURST`
     排空超时逃逸、Fig 4.6 连续读 + 滑窗 `BFCP` 命令解码。
 
@@ -87,9 +92,9 @@ IT68051 FullBusDDR -> iddr_bus_in -> video_stream
 - 板级 I/O 数值是估算约束，不是叠层/长度 signoff。
 - `fpga/gowin/run_pnr.tcl` 必须显式固定 `place_option=0`、`route_option=0` 和
   `correct_hold_violation=1`，避免复用上一次试验的工程状态。
-- 当前 `hdmi_capture_selftest.gprj`（`v1.0`）结果：0 setup / 0 hold，最差 `+0.003ns/+0.143ns`，
-  实际 Fmax 视频 `150.665MHz`、UI `105.463MHz`、USB `106.180MHz`。不得把该余量
-  当成硬件实测极限。
+- 当前 `hdmi_capture_selftest.gprj`（`v1_50m_final2`）结果：0 setup / 0 hold，最差 setup `+0.028ns`，
+  实际 Fmax 视频 `151.240MHz`、UI `105.441MHz`、USB `100.477MHz`、控制面 `ddr50_clk 90.979MHz`。
+  不得把该余量当成硬件实测极限。
 
 ## 权威目录
 
@@ -140,8 +145,9 @@ IT68051 FullBusDDR -> iddr_bus_in -> video_stream
 python fpga/gowin/run_flow.py --name release_v1 --tcl run_pnr_selftest.tcl --timeout 240 --stall 60
 ```
 
-### 主机、测试与 EDID（`host/`、`fpga/tb/`、`fpga/edid/`）
+### 主机、SDK、测试与 EDID（`sdk/`、`host/`、`fpga/tb/`、`fpga/edid/`）
 
+- `sdk/`：面向接入方的开箱即用 SDK 与文档（`sdk/README.md`、`sdk/windows/capture_demo.py`、`sdk/linux/hdmi_capture_rx.c` & `Makefile`）。
 - `host/linux_rx.py`、`host/test_linux_rx.py`：六格式、任意分包、完整帧校验。
 - `host/win_capture.py`、`host/tools/pixmode_status.py`、`host/tools/it68051_probe.py`：Windows 实测与只读 I2C 诊断。
 - `fpga/edid/gen_edid_init_rtl.py`、`fpga/edid/edid_lt2k120_final.json`、`fpga/edid/verify_edid.py`：EDID 生成与校验。

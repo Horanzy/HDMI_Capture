@@ -16,6 +16,10 @@ create_generated_clock -name ddr_ui_clk -source [get_pins {u_ddr_pll/PLLA_inst/C
 
 set_false_path -from [get_clocks {clk_vid}] -to [get_clocks {clk_usb}]
 set_false_path -from [get_clocks {clk_usb}] -to [get_clocks {clk_vid}]
+set_false_path -from [get_clocks {ddr50_clk}] -to [get_clocks {clk_usb}]
+set_false_path -from [get_clocks {clk_usb}] -to [get_clocks {ddr50_clk}]
+set_false_path -from [get_clocks {ddr50_clk}] -to [get_clocks {clk_vid}]
+set_false_path -from [get_clocks {clk_vid}] -to [get_clocks {ddr50_clk}]
 # async_fifo_dc Gray-pointer synchronizers and the two-FF DDR control crossings.
 set_false_path -from [get_clocks {clk_vid}] -to [get_clocks {ddr_ui_clk}]
 set_false_path -from [get_clocks {ddr_ui_clk}] -to [get_clocks {clk_vid}]

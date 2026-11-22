@@ -55,7 +55,7 @@
 module init_ctrl #(
     parameter AUTO_FORMAT       = 0,   // 0 = fixed YUV422; 1 = INT/AVI automatic format
     parameter STREAM_STABLE_MS = 100,
-    parameter STREAM_LOST_MS   = 30,
+    parameter STREAM_LOST_MS   = 200,
     parameter POLL_TIMEOUT_MS  = 250,
     parameter EN_EDID          = 1,    // 0 = v1 behaviour (no EDID upload)
     parameter EN_EDID_RB       = 1,    // 0 = skip the EDID read-back words
@@ -65,11 +65,13 @@ module init_ctrl #(
     parameter EDID_FIRST       = 0,    // 1 = EDID -> HPD -> table -> EDID again (workaround:
                                        //     the table breaks DDC serving on this part)
     parameter EDID_SCR_DEPTH   = 528,  // must match edid_init SCRIPT_DEPTH
-    parameter OUT_DUAL_PIXEL   = 1     // 1 = configure EvenOdd dual-pixel TTL output at
+    parameter OUT_DUAL_PIXEL   = 1,    // 1 = configure EvenOdd dual-pixel TTL output at
                                        //     video service, exactly like the EVB's
                                        //     iTE68051_Video_Output_Setting() dual branch
                                        //     (manual Chap7: HActive divides by 2 per link).
                                        //     0 = v18 single-pixel output path.
+    parameter [16:0] TICK_MS_MAX   = 17'd99_999,    // 100 MHz default; 49_999 for 50 MHz
+    parameter [20:0] ALIVE_TIMEOUT = 21'd1_199_999  // 12 ms at 100 MHz; 599_999 for 50 MHz
 ) (
     input  wire        clk_usb,
     input  wire        rstn,
@@ -129,7 +131,9 @@ module init_ctrl #(
     output wire [15:0] dbg_nack_info,   // {opcode[3:0], opaddr[11:0]} at last NACK
     output wire [15:0] dbg_cur_info,    // {opcode[3:0], opaddr[11:0]} now
     output wire [15:0] dbg_edid_state,  // {4'd0, edid_phase, scr_raddr[10:0]}
-    output wire [4:0]  dbg_nack_step    // M_RUN step at the last NACK
+    output wire [4:0]  dbg_nack_step,   // M_RUN step at the last NACK
+    output wire [15:0] dbg_reg16_17,    // {reg16h, reg17h} -> heartbeat P6
+    output wire [10:0] dbg_reg18_e5     // {reg98h, reg7e5_q} -> heartbeat P4
 );
 
     assign dbg_main_st = main_st;
@@ -146,6 +150,8 @@ module init_ctrl #(
     reg [4:0]  dbg_nack_step_q;
     assign dbg_nack_info = dbg_nack_info_q;
     assign dbg_nack_step = dbg_nack_step_q;
+    assign dbg_reg16_17  = {reg16h, reg17h};
+    assign dbg_reg18_e5  = {reg98h, reg7e5_q};
 
     localparam [7:0] DEV_W = 8'h90, DEV_R = 8'h91, REG_BANK = 8'h0F;
     localparam [7:0] DEV_EDID_W = 8'hA8, DEV_EDID_R = 8'hA9;  // EDID SRAM slave
@@ -164,7 +170,7 @@ module init_ctrl #(
     // a multi-driver net (Gowin EX1999/EX2000, real synthesis error).
     reg [16:0] tcnt;
     reg [9:0]  tms;
-    wire       tick_ms = (tcnt == 17'd99_999);
+    wire       tick_ms = (tcnt == TICK_MS_MAX);
     always @(posedge clk_usb or negedge rstn) begin
         if (!rstn)        tcnt <= 17'd0;
         else if (tick_ms) tcnt <= 17'd0;
@@ -183,7 +189,7 @@ module init_ctrl #(
             act_d <= {act_d[0], vid_act_edge};
             if (act_edge) begin
                 alive_cnt <= 21'd0; alive <= 1'b1;
-            end else if (alive_cnt == 21'd1_199_999) begin
+            end else if (alive_cnt == ALIVE_TIMEOUT) begin
                 // 12 ms timeout covers 24/25/30 Hz vblank with large margin
                 alive_cnt <= 21'd0; alive <= 1'b0;
             end else alive_cnt <= alive_cnt + 21'd1;
@@ -240,6 +246,10 @@ module init_ctrl #(
     reg [3:0]  eq_gear;
     reg        eq_was_hdmi2;
     reg [7:0]  eq_rs_b, eq_rs_g, eq_rs_r, eq_dfe;
+    reg [7:0]  reg16h, reg17h, reg98h;
+    reg [2:0]  reg7e5_q;
+    reg [3:0]  no_h2_polls;
+    reg [11:0] det_height;
     reg [12:0] wait_ms;
     reg        p1_pwr5v, p1_clk_on, p1_clk_valid;
     reg        soft_rst_tried, no_clk_rst_done;
@@ -366,8 +376,10 @@ module init_ctrl #(
             exp_de_w <= 12'd0; exp_v_act <= 12'd0;
             service_phase <= 7'd0; svc_wait <= 1'b0; svc_wait_ms <= 10'd2;
             poll_kind <= 2'd0;
-            eq_cooldown <= 4'd0; eq_gear <= 4'd6; eq_was_hdmi2 <= 1'b0;
+            eq_cooldown <= 4'd0; eq_gear <= 4'd0; eq_was_hdmi2 <= 1'b0;
             eq_rs_b <= 8'h9F; eq_rs_g <= 8'h9F; eq_rs_r <= 8'h9F; eq_dfe <= 8'h00;
+            reg16h <= 8'h00; reg17h <= 8'h00; reg98h <= 8'h00; reg7e5_q <= 3'd0; no_h2_polls <= 4'd0;
+            det_height <= 12'd0;
             wait_ms <= 13'd0;
             p1_pwr5v <= 1'b1; p1_clk_on <= 1'b1; p1_clk_valid <= 1'b0;
             soft_rst_tried <= 1'b0; no_clk_rst_done <= 1'b0;
@@ -430,8 +442,10 @@ module init_ctrl #(
                     det_crop_valid <= 1'b0;
                     service_phase <= 7'd0; svc_wait <= 1'b0; svc_wait_ms <= 10'd2;
                     poll_kind <= 2'd0;
-                    eq_cooldown <= 4'd0; eq_gear <= 4'd6; eq_was_hdmi2 <= 1'b0;
+                    eq_cooldown <= 4'd0; eq_gear <= 4'd0; eq_was_hdmi2 <= 1'b0;
                     eq_rs_b <= 8'h9F; eq_rs_g <= 8'h9F; eq_rs_r <= 8'h9F; eq_dfe <= 8'h00;
+                    reg16h <= 8'h00; reg17h <= 8'h00; reg98h <= 8'h00; reg7e5_q <= 3'd0; no_h2_polls <= 4'd0;
+                    det_height <= 12'd0;
                     wait_ms <= 13'd0;
                     soft_rst_tried <= 1'b0;
                     p1_pwr5v <= 1'b1; p1_clk_on <= 1'b1; p1_clk_valid <= 1'b0;
@@ -525,8 +539,7 @@ module init_ctrl #(
                         case (opcode)
                             OP_WRITE, OP_WRITEF: begin
                                 case (step)
-                                    T_BVAL:   step <= plain_w ? T_START2 : T_BRANCH;
-                                    T_RREG:   step <= plain_w ? T_VAL    : T_START3;
+                                    T_RREG:   step <= plain_w ? T_VAL    : T_BRANCH;
                                     T_VAL:    step <= T_VSTOP2;
                                     T_VSTOP2: begin
                                         if (service_phase == 7'd0) begin
@@ -845,6 +858,8 @@ module init_ctrl #(
                                                 end
                                                 7'd28: begin
                                                     service_phase <= 7'd0;
+                                                    exp_de_w <= det_width[13:2];
+                                                    exp_v_act <= det_height;
                                                     detect_done <= 1'b1;
                                                     stable_ms <= 8'd0;
                                                     lost_ms <= 8'd0;
@@ -899,20 +914,26 @@ module init_ctrl #(
                                                 7'd72: begin service_phase <= 7'd73; opcode <= OP_WRITEF; opaddr <= 12'h729; opmask <= 8'hFF; opval <= 8'h00; step <= T_START; end
                                                 7'd73: begin service_phase <= 7'd74; opcode <= OP_WRITEF; opaddr <= 12'h722; opmask <= 8'hFF; opval <= 8'h00; step <= T_START; end
                                                 7'd74: begin
-                                                    service_phase <= 7'd0;
                                                     eq_was_hdmi2  <= 1'b1;
                                                     eq_cooldown   <= 4'd1;
-                                                    case (eq_gear)
-                                                        4'd6: eq_gear <= 4'd7;
-                                                        4'd7: eq_gear <= 4'd8;
-                                                        4'd8: eq_gear <= 4'd9;
-                                                        4'd9: eq_gear <= 4'd5;
-                                                        4'd5: eq_gear <= 4'd4;
-                                                        4'd4: eq_gear <= 4'd3;
-                                                        4'd3: eq_gear <= 4'd2;
-                                                        4'd2: eq_gear <= 4'd1;
-                                                        default: eq_gear <= 4'd6;
-                                                    endcase
+                                                    if (eq_gear == 4'd15) begin
+                                                        eq_gear <= 4'd0;
+                                                        reg7e5_q <= (reg7e5_q == 3'd0) ? 3'd7 : 3'd0;
+                                                        service_phase <= 7'd78;
+                                                        opcode <= OP_WRITE;
+                                                        opaddr <= 12'h7E5;
+                                                        opmask <= 8'h1C;
+                                                        opval  <= (reg7e5_q == 3'd0) ? 8'h1C : 8'h00;
+                                                        step   <= T_START;
+                                                    end else begin
+                                                        eq_gear <= eq_gear + 4'd1;
+                                                        service_phase <= 7'd0;
+                                                        tms <= 10'd0;
+                                                        main_st <= M_WAIT;
+                                                    end
+                                                end
+                                                7'd78: begin
+                                                    service_phase <= 7'd0;
                                                     tms           <= 10'd0;
                                                     main_st       <= M_WAIT;
                                                 end
@@ -937,7 +958,9 @@ module init_ctrl #(
                                                     service_phase <= 7'd0;
                                                     eq_was_hdmi2  <= 1'b0;
                                                     eq_cooldown   <= 4'd0;
-                                                    eq_gear       <= 4'd6;
+                                                    eq_gear       <= 4'd0;
+                                                    reg7e5_q      <= 3'd0;
+                                                    no_h2_polls   <= 4'd0;
                                                     tms           <= 10'd0;
                                                     main_st       <= M_WAIT;
                                                 end
@@ -974,7 +997,9 @@ module init_ctrl #(
                                                 7'd102: begin
                                                     service_phase  <= 7'd0;
                                                     eq_was_hdmi2   <= 1'b0;
-                                                    eq_gear        <= 4'd6;
+                                                    eq_gear        <= 4'd0;
+                                                    reg7e5_q       <= 3'd0;
+                                                    no_h2_polls    <= 4'd0;
                                                     eq_cooldown    <= 4'd0;
                                                     detect_done    <= 1'b0;
                                                     det_crop_valid <= 1'b0;
@@ -983,6 +1008,8 @@ module init_ctrl #(
                                                 end
                                                 7'd29, 7'd30: begin         // service complete (legacy aliases)
                                                     service_phase <= 7'd0;
+                                                    exp_de_w <= det_width[13:2];
+                                                    exp_v_act <= det_height;
                                                     detect_done <= 1'b1;
                                                     stable_ms <= 8'd0;
                                                     lost_ms <= 8'd0;
@@ -1075,19 +1102,17 @@ module init_ctrl #(
                                             7'd4: det_hlo <= i2c_rx; // bank0 0x9D
                                             7'd5: begin // bank0 0x9E; YUV420 reports half width
                                                 det_width <= {1'b0, i2c_rx[5:0], det_hlo} <<
-                                                             (det_input_fmt == 2'b11);
+                                                             ((AUTO_FORMAT != 0) && (det_input_fmt == 2'b11));
                                             end
                                             7'd6: det_vlo <= i2c_rx; // bank0 0xA4
                                             7'd7: begin // bank0 0xA5
                                                 crop_x0 <= crop_x_calc[11:0];
                                                 crop_y0 <= crop_y_calc[11:0];
-                                                exp_de_w <= meas_width_eff[13:2];
-                                                exp_v_act <= meas_height[11:0];
+                                                det_height <= meas_height[11:0];
                                                 det_crop_valid <= (meas_width_eff >= 15'd640) &&
                                                     (meas_width_eff <= 15'd4096) &&
                                                     (meas_height >= 15'd640) &&
-                                                    (meas_height <= 15'd2400) &&
-                                                    !det_width[0] && !det_vlo[0];
+                                                    (meas_height <= 15'd2400);
                                                 det_changed <= (det_fmt != pixel_fmt) ||
                                                     ({3'd0, crop_x0} != crop_x_calc) ||
                                                     ({3'd0, crop_y0} != crop_y_calc);
@@ -1145,6 +1170,7 @@ module init_ctrl #(
                                     T_RX:     begin rd_val <= i2c_rx; step <= T_RSTOP; end
                                     T_RSTOP:  begin
                                         if (poll_kind == 2'd1) begin
+                                            reg98h <= rd_val;
                                             if (poll_hit) begin
                                                 p1_pwr5v  <= 1'b1;
                                                 p1_clk_on <= 1'b1;
@@ -1162,6 +1188,7 @@ module init_ctrl #(
                                                 step           <= T_START;
                                             end
                                         end else if (poll_kind == 2'd3) begin
+                                            reg16h       <= rd_val;
                                             p1_pwr5v     <= rd_val[0];
                                             p1_clk_on    <= rd_val[2];
                                             p1_clk_valid <= rd_val[3];
@@ -1170,7 +1197,9 @@ module init_ctrl #(
                                                 wait_ms         <= 13'd0;
                                                 soft_rst_tried  <= 1'b0;
                                                 no_clk_rst_done <= 1'b0;
-                                                eq_gear         <= 4'd6;
+                                                eq_gear         <= 4'd0;
+                                                reg7e5_q        <= 3'd0;
+                                                no_h2_polls     <= 4'd0;
                                                 eq_cooldown     <= 4'd0;
                                                 poll_kind       <= 2'd0;
                                                 if (eq_was_hdmi2) begin
@@ -1194,27 +1223,44 @@ module init_ctrl #(
                                                 step      <= T_START;
                                             end
                                         end else if (poll_kind == 2'd2) begin
+                                            reg17h    <= rd_val;
                                             poll_kind <= 2'd0;
                                             if (poll_hit) begin
+                                                no_h2_polls <= 4'd0;
                                                 if (p1_clk_valid) begin
                                                     if (eq_cooldown == 4'd0) begin
-                                                        case (eq_gear)
-                                                            4'd1: begin eq_dfe <= 8'h00; eq_rs_b <= 8'hBF; eq_rs_g <= 8'hBF; eq_rs_r <= 8'hBF; end
-                                                            4'd2: begin eq_dfe <= 8'h00; eq_rs_b <= 8'h9F; eq_rs_g <= 8'h9F; eq_rs_r <= 8'h9F; end
-                                                            4'd3: begin eq_dfe <= 8'h40; eq_rs_b <= 8'h9E; eq_rs_g <= 8'h9E; eq_rs_r <= 8'h9E; end
-                                                            4'd4: begin eq_dfe <= 8'h40; eq_rs_b <= 8'h8F; eq_rs_g <= 8'h8F; eq_rs_r <= 8'h8F; end
-                                                            4'd5: begin eq_dfe <= 8'h40; eq_rs_b <= 8'h8E; eq_rs_g <= 8'h8E; eq_rs_r <= 8'h8E; end
-                                                            4'd6: begin eq_dfe <= 8'h40; eq_rs_b <= 8'h86; eq_rs_g <= 8'h86; eq_rs_r <= 8'h86; end
-                                                            4'd7: begin eq_dfe <= 8'h40; eq_rs_b <= 8'h83; eq_rs_g <= 8'h83; eq_rs_r <= 8'h83; end
-                                                            4'd8: begin eq_dfe <= 8'h00; eq_rs_b <= 8'h80; eq_rs_g <= 8'h83; eq_rs_r <= 8'h82; end
-                                                            default: begin eq_dfe <= 8'h40; eq_rs_b <= 8'h81; eq_rs_g <= 8'h83; eq_rs_r <= 8'h83; end
-                                                        endcase
-                                                        service_phase <= 7'd70;
-                                                        opcode        <= OP_WRITEF;
-                                                        opaddr        <= 12'h43B;
-                                                        opmask        <= 8'hFF;
-                                                        opval         <= 8'h23;
-                                                        step          <= T_START;
+                                                        if (eq_gear <= 4'd1) begin
+                                                            eq_dfe        <= (eq_gear == 4'd0) ? 8'h40 : 8'h00;
+                                                            service_phase <= 7'd40;
+                                                            opcode        <= OP_WRITEF;
+                                                            opaddr        <= 12'h720;
+                                                            opmask        <= 8'hFF;
+                                                            opval         <= 8'h1B;
+                                                            step          <= T_START;
+                                                        end else begin
+                                                            case (eq_gear)
+                                                                4'd2:  begin eq_dfe <= 8'h00; eq_rs_b <= 8'hFF; eq_rs_g <= 8'hFF; eq_rs_r <= 8'hFF; end
+                                                                4'd3:  begin eq_dfe <= 8'h40; eq_rs_b <= 8'hFF; eq_rs_g <= 8'hFF; eq_rs_r <= 8'hFF; end
+                                                                4'd4:  begin eq_dfe <= 8'h00; eq_rs_b <= 8'hFE; eq_rs_g <= 8'hFE; eq_rs_r <= 8'hFE; end
+                                                                4'd5:  begin eq_dfe <= 8'h40; eq_rs_b <= 8'hFE; eq_rs_g <= 8'hFE; eq_rs_r <= 8'hFE; end
+                                                                4'd6:  begin eq_dfe <= 8'h00; eq_rs_b <= 8'hBF; eq_rs_g <= 8'hBF; eq_rs_r <= 8'hBF; end
+                                                                4'd7:  begin eq_dfe <= 8'h40; eq_rs_b <= 8'hBF; eq_rs_g <= 8'hBF; eq_rs_r <= 8'hBF; end
+                                                                4'd8:  begin eq_dfe <= 8'h00; eq_rs_b <= 8'hBE; eq_rs_g <= 8'hBE; eq_rs_r <= 8'hBE; end
+                                                                4'd9:  begin eq_dfe <= 8'h40; eq_rs_b <= 8'hBE; eq_rs_g <= 8'hBE; eq_rs_r <= 8'hBE; end
+                                                                4'd10: begin eq_dfe <= 8'h00; eq_rs_b <= 8'h9F; eq_rs_g <= 8'h9F; eq_rs_r <= 8'h9F; end
+                                                                4'd11: begin eq_dfe <= 8'h40; eq_rs_b <= 8'h9F; eq_rs_g <= 8'h9F; eq_rs_r <= 8'h9F; end
+                                                                4'd12: begin eq_dfe <= 8'h40; eq_rs_b <= 8'h9E; eq_rs_g <= 8'h9E; eq_rs_r <= 8'h9E; end
+                                                                4'd13: begin eq_dfe <= 8'h40; eq_rs_b <= 8'h8F; eq_rs_g <= 8'h8F; eq_rs_r <= 8'h8F; end
+                                                                4'd14: begin eq_dfe <= 8'h40; eq_rs_b <= 8'h87; eq_rs_g <= 8'h87; eq_rs_r <= 8'h87; end
+                                                                default: begin eq_dfe <= 8'h40; eq_rs_b <= 8'h83; eq_rs_g <= 8'h83; eq_rs_r <= 8'h83; end
+                                                            endcase
+                                                            service_phase <= 7'd70;
+                                                            opcode        <= OP_WRITEF;
+                                                            opaddr        <= 12'h43B;
+                                                            opmask        <= 8'hFF;
+                                                            opval         <= 8'h23;
+                                                            step          <= T_START;
+                                                        end
                                                     end else begin
                                                         eq_cooldown <= eq_cooldown - 4'd1;
                                                         tms         <= 10'd0;
@@ -1224,14 +1270,49 @@ module init_ctrl #(
                                                     tms     <= 10'd0;
                                                     main_st <= M_WAIT;
                                                 end
-                                            end else if (eq_was_hdmi2) begin
+                                            end else if (p1_pwr5v && !eq_was_hdmi2 && (reg7e5_q == 3'd0)) begin
+                                                if (no_h2_polls >= 4'd4) begin
+                                                    no_h2_polls   <= 4'd0;
+                                                    reg7e5_q      <= 3'd7;
+                                                    eq_gear       <= 4'd0;
+                                                    eq_cooldown   <= 4'd0;
+                                                    service_phase <= 7'd78;
+                                                    opcode        <= OP_WRITE;
+                                                    opaddr        <= 12'h7E5;
+                                                    opmask        <= 8'h1C;
+                                                    opval         <= 8'h1C;
+                                                    step          <= T_START;
+                                                end else begin
+                                                    no_h2_polls <= no_h2_polls + 4'd1;
+                                                    eq_cooldown <= 4'd0;
+                                                    tms         <= 10'd0;
+                                                    main_st     <= M_WAIT;
+                                                end
+                                            end else if (eq_was_hdmi2 && (reg7e5_q == 3'd0)) begin
                                                 // HDMI 1.4 or unlocked after HDMI 2.0: restore 0x9F static EQ + clear SCDC + EQRst
+                                                reg7e5_q      <= 3'd0;
+                                                no_h2_polls   <= 4'd0;
                                                 service_phase <= 7'd80;
                                                 opcode        <= OP_WRITEF;
                                                 opaddr        <= 12'h722;
                                                 opmask        <= 8'hFF;
                                                 opval         <= 8'h00;
                                                 step          <= T_START;
+                                            end else if (reg7e5_q != 3'd0) begin
+                                                if (no_h2_polls >= 4'd4) begin
+                                                    no_h2_polls   <= 4'd0;
+                                                    reg7e5_q      <= 3'd0;
+                                                    service_phase <= 7'd78;
+                                                    opcode        <= OP_WRITE;
+                                                    opaddr        <= 12'h7E5;
+                                                    opmask        <= 8'h1C;
+                                                    opval         <= 8'h00;
+                                                    step          <= T_START;
+                                                end else begin
+                                                    no_h2_polls <= no_h2_polls + 4'd1;
+                                                    tms         <= 10'd0;
+                                                    main_st     <= M_WAIT;
+                                                end
                                             end else begin
                                                 eq_cooldown <= 4'd0;
                                                 tms         <= 10'd0;
@@ -1318,18 +1399,16 @@ module init_ctrl #(
                         wait_ms <= 13'd0;
                         tms <= 10'd0;
                         main_st <= M_RST_LO;
-                    end else if (!svc_poll && p1_pwr5v &&
-                                 ((p1_clk_on && wait_ms >= 13'd3500) ||
-                                  (!p1_clk_on && !no_clk_rst_done && wait_ms >= 13'd6000))) begin
-                        // Level 2 escalation: full hardware SYSRSTN + init + EDID + clean HPD pulse
-                        if (!p1_clk_on)
-                            no_clk_rst_done <= 1'b1;
+                    end else if (!svc_poll && p1_pwr5v && !p1_clk_on && !no_clk_rst_done && wait_ms >= 13'd6000) begin
+                        // Level 2 escalation: full hardware SYSRSTN + init + EDID + clean HPD pulse (only when no TMDS clock)
+                        no_clk_rst_done <= 1'b1;
                         wait_ms <= 13'd0;
                         tms <= 10'd0;
                         main_st <= M_RST_LO;
-                    end else if (!svc_poll && p1_pwr5v && !soft_rst_tried && wait_ms >= 13'd1500) begin
+                    end else if (!svc_poll && p1_pwr5v && !soft_rst_tried && wait_ms >= 13'd7500) begin
                         // Level 1.5 escalation: HPD-preserving Port-1 soft reset
                         soft_rst_tried <= 1'b1;
+                        wait_ms <= 13'd0;
                         service_phase <= 7'd90;
                         opcode <= OP_WRITE;
                         opaddr <= 12'h02B;
@@ -1406,7 +1485,8 @@ module init_ctrl #(
                             det_crop_valid <= 1'b0;
                             exp_de_w       <= 12'd0;
                             exp_v_act      <= 12'd0;
-                            eq_gear        <= 4'd6;
+                            reg7e5_q       <= 3'd0;
+                            no_h2_polls    <= 4'd0;
                             eq_cooldown    <= 4'd0;
                             wait_ms        <= 13'd0;
                             soft_rst_tried <= 1'b0;
@@ -1423,6 +1503,8 @@ module init_ctrl #(
 
                 M_SVC_START: begin
                     service_phase <= 7'd0;
+                    exp_de_w      <= 12'd0;
+                    exp_v_act     <= 12'd0;
                     svc_wait      <= 1'b1;
                     svc_wait_ms   <= 10'd20;
                     tms           <= 10'd0;
