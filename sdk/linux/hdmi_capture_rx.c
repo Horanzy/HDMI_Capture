@@ -12,6 +12,8 @@
 #define LINE_BYTES  1616
 #define CROP_W      640
 #define CROP_H      640
+#define MAX_H       2160
+#define MAX_W       2560
 #define NSLOTS      8
 
 static double now_sec(void) {
@@ -78,7 +80,48 @@ static int save_ppm(const char *path, const uint8_t *rows[CROP_H]) {
     return 0;
 }
 
-static int run_capture(double secs, const char *out_ppm, int monitor_mode) {
+static int save_ppm_yuy2(const char *path, const uint8_t **rows, int width, int height) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) {
+        perror("fopen");
+        return -1;
+    }
+    fprintf(fp, "P6\n%d %d\n255\n", width, height);
+
+    uint8_t *rgb_line = (uint8_t *)malloc((size_t)width * 3);
+    if (!rgb_line) {
+        fclose(fp);
+        return -1;
+    }
+    for (int y = 0; y < height; y++) {
+        const uint8_t *pay = rows[y];
+        for (int x = 0; x < width; x += 2) {
+            float y0 = (float)pay[x * 2 + 0];
+            float cb = (float)pay[x * 2 + 1];
+            float y1 = (float)pay[x * 2 + 2];
+            float cr = (float)pay[x * 2 + 3];
+
+            float cbn = (cb - 128.0f) * (255.0f / 224.0f);
+            float crn = (cr - 128.0f) * (255.0f / 224.0f);
+
+            float yf0 = (y0 - 16.0f) * (255.0f / 219.0f);
+            rgb_line[x * 3 + 0] = clamp8(yf0 + 1.5748f * crn);
+            rgb_line[x * 3 + 1] = clamp8(yf0 - 0.1873f * cbn - 0.4681f * crn);
+            rgb_line[x * 3 + 2] = clamp8(yf0 + 1.8556f * cbn);
+
+            float yf1 = (y1 - 16.0f) * (255.0f / 219.0f);
+            rgb_line[(x + 1) * 3 + 0] = clamp8(yf1 + 1.5748f * crn);
+            rgb_line[(x + 1) * 3 + 1] = clamp8(yf1 - 0.1873f * cbn - 0.4681f * crn);
+            rgb_line[(x + 1) * 3 + 2] = clamp8(yf1 + 1.8556f * cbn);
+        }
+        fwrite(rgb_line, 1, (size_t)width * 3, fp);
+    }
+    free(rgb_line);
+    fclose(fp);
+    return 0;
+}
+
+static int run_capture(double secs, const char *out_ppm, int monitor_mode, int crop_en) {
     FT_HANDLE h = NULL;
     FT_STATUS st = FT_Create((PVOID)0, FT_OPEN_BY_INDEX, &h);
     if (st != FT_OK || !h) {
@@ -88,9 +131,11 @@ static int run_capture(double secs, const char *out_ppm, int monitor_mode) {
     FT_SetPipeTimeout(h, 0x82, 2000);
     FT_SetPipeTimeout(h, 0x02, 2000);
 
-    /* Ensure normal video mode (BFCP 0x11 = TX_TEST_OFF) */
+    /* Ensure normal video mode (BFCP 0x11 = TX_TEST_OFF) and set crop/full mode */
     uint8_t bfcp[16] = {'B', 'F', 'C', 'P', 0x11, 8};
     ULONG sent = 0;
+    FT_WritePipe(h, 0x02, bfcp, sizeof(bfcp), &sent, 500);
+    bfcp[4] = crop_en ? 0x20 : 0x21;
     FT_WritePipe(h, 0x02, bfcp, sizeof(bfcp), &sent, 500);
 
     uint8_t *bufs[NSLOTS];
@@ -278,26 +323,46 @@ static int run_capture(double secs, const char *out_ppm, int monitor_mode) {
            tot_bytes / dt / 1e6, tot_bytes, dt, ncomp, nshort,
            nshort * 100.0 / (ncomp ? ncomp : 1));
 
-    const uint8_t *rows[CROP_H];
-    const uint8_t *best_rows[CROP_H];
-    memset(rows, 0, sizeof(rows));
-    memset(best_rows, 0, sizeof(best_rows));
+    const uint8_t **rows = (const uint8_t **)calloc(MAX_H, sizeof(uint8_t *));
+    const uint8_t **best_rows = (const uint8_t **)calloc(MAX_H, sizeof(uint8_t *));
+    if (!rows || !best_rows) {
+        fprintf(stderr, "calloc rows failed\n");
+        free(rows); free(best_rows); free(ring);
+        return 1;
+    }
 
     uint32_t cur_f = 0, last_complete_f = 0;
+    uint8_t cur_fmt = 5, best_fmt = 5;
+    int cur_w = CROP_W, cur_h = CROP_H, best_w = CROP_W, best_h = CROP_H;
     int cur_lines = 0, complete_frames = 0;
     uint16_t first_drop = 0, last_drop = 0, last_status = 0;
     int have_drop = 0;
     for (size_t p = 0; p + 16 <= ring_len; ) {
         if ((ring[p + 9] & 0xEF) == 0xC2 && ring[p + 10] == 0x51 && ring[p + 11] == 0xA5) {
             uint8_t typ = (ring[p + 8] >> 5) & 7;
+            uint8_t fmt = (ring[p + 8] >> 2) & 7;
+            uint8_t eolf = ring[p + 8] & 1;
             uint16_t drop = u16le(ring + p + 12);
             last_status = u16le(ring + p + 14);
             if (typ == 0) {
-                if (p + LINE_BYTES > ring_len) break;
-                int next_ok = (p + LINE_BYTES + 16 > ring_len) ||
-                              ((ring[p + LINE_BYTES + 9] & 0xEF) == 0xC2 &&
-                               ring[p + LINE_BYTES + 10] == 0x51 &&
-                               ring[p + LINE_BYTES + 11] == 0xA5);
+                int w = 0, exp_h = 0;
+                size_t line_bytes = 0;
+                if (fmt == 5) {
+                    w = CROP_W; exp_h = CROP_H; line_bytes = LINE_BYTES;
+                } else if (fmt == 6) {
+                    w = (int)u16le(ring + p + 6);
+                    if (w < 160 || w > MAX_W || (w & 7)) { p += 4; continue; }
+                    exp_h = 0;
+                    line_bytes = (size_t)(16 + w * 2);
+                } else {
+                    p += 16;
+                    continue;
+                }
+                if (p + line_bytes > ring_len) break;
+                int next_ok = (p + line_bytes + 16 > ring_len) ||
+                              ((ring[p + line_bytes + 9] & 0xEF) == 0xC2 &&
+                               ring[p + line_bytes + 10] == 0x51 &&
+                               ring[p + line_bytes + 11] == 0xA5);
                 if (!next_ok) {
                     p += 4;
                     continue;
@@ -306,21 +371,23 @@ static int run_capture(double secs, const char *out_ppm, int monitor_mode) {
                 last_drop = drop;
                 uint32_t f = u32le(ring + p);
                 uint16_t l = u16le(ring + p + 4);
-                if (f != cur_f) {
-                    if (cur_lines == CROP_H) {
+                if (f != cur_f || fmt != cur_fmt || w != cur_w) {
+                    if (cur_h > 0 && cur_lines == cur_h) {
                         complete_frames++;
                         last_complete_f = cur_f;
-                        memcpy(best_rows, rows, sizeof(rows));
+                        best_fmt = cur_fmt; best_w = cur_w; best_h = cur_h;
+                        memcpy(best_rows, rows, (size_t)cur_h * sizeof(uint8_t *));
                     }
-                    memset(rows, 0, sizeof(rows));
-                    cur_f = f;
+                    memset(rows, 0, MAX_H * sizeof(uint8_t *));
+                    cur_f = f; cur_fmt = fmt; cur_w = w; cur_h = exp_h;
                     cur_lines = 0;
                 }
-                if (l < CROP_H) {
+                if (fmt == 6 && eolf) cur_h = (int)l + 1;
+                if (l < MAX_H) {
                     if (!rows[l]) cur_lines++;
                     rows[l] = ring + p + 16;
                 }
-                p += LINE_BYTES;
+                p += line_bytes;
             } else {
                 p += 16;
             }
@@ -328,28 +395,33 @@ static int run_capture(double secs, const char *out_ppm, int monitor_mode) {
             p += 4;
         }
     }
-    if (cur_lines == CROP_H) {
+    if (cur_h > 0 && cur_lines == cur_h) {
         complete_frames++;
         last_complete_f = cur_f;
-        memcpy(best_rows, rows, sizeof(rows));
+        best_fmt = cur_fmt; best_w = cur_w; best_h = cur_h;
+        memcpy(best_rows, rows, (size_t)cur_h * sizeof(uint8_t *));
     }
 
-    printf("  complete_640=%d (last_f=%u), drop_cnt=%u->%u, status=0x%04X\n",
-           complete_frames, last_complete_f, first_drop, last_drop, last_status);
+    printf("  complete_frames=%d (%dx%d fmt=%u last_f=%u), drop_cnt=%u->%u, status=0x%04X\n",
+           complete_frames, best_w, best_h, best_fmt, last_complete_f, first_drop, last_drop, last_status);
 
     if (out_ppm && complete_frames > 0) {
-        if (save_ppm(out_ppm, best_rows) == 0) {
+        int rc = (best_fmt == 5) ? save_ppm(out_ppm, best_rows)
+                                 : save_ppm_yuy2(out_ppm, best_rows, best_w, best_h);
+        if (rc == 0) {
             printf("  saved %s\n", out_ppm);
         }
     }
+    free(rows);
+    free(best_rows);
     free(ring);
     return (complete_frames > 0) ? 0 : 2;
 }
 
 static void print_usage(const char *prog) {
     printf("Usage:\n"
-           "  %s [--secs N] [--out frame.ppm]   Capture N seconds (default 5) and save last 640x640 frame\n"
-           "  %s --monitor [N]                  Print per-second throughput and heartbeat transitions for N seconds\n",
+           "  %s [--secs N] [--out frame.ppm] [--full]   Capture N seconds (default 5; --full = 8-bit full frame)\n"
+           "  %s --monitor [N] [--full]                  Print per-second throughput and heartbeat transitions\n",
            prog, prog);
 }
 
@@ -357,6 +429,7 @@ int main(int argc, char **argv) {
     double secs = 5.0;
     const char *out_ppm = "frame_jetson.ppm";
     int monitor_mode = 0;
+    int crop_en = 1;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--monitor") == 0) {
@@ -370,6 +443,8 @@ int main(int argc, char **argv) {
             secs = atof(argv[++i]);
         } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
             out_ppm = argv[++i];
+        } else if (strcmp(argv[i], "--full") == 0) {
+            crop_en = 0;
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -379,5 +454,5 @@ int main(int argc, char **argv) {
         }
     }
 
-    return run_capture(secs, out_ppm, monitor_mode);
+    return run_capture(secs, out_ppm, monitor_mode, crop_en);
 }

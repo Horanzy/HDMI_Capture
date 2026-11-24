@@ -11,7 +11,8 @@
 //
 // Command packet (16 bytes, little-endian on the wire):
 //   byte0..3  'B','F','C','P'   (0x42 0x46 0x43 0x50)
-//   byte4     cmd   : 0x02=SOFT_RESET, 0x10=TX_TEST_ON, 0x11=TX_TEST_OFF
+//   byte4     cmd   : 0x02=SOFT_RESET, 0x10=TX_TEST_ON, 0x11=TX_TEST_OFF,
+//                     0x20=CROP_ON (640x640 fmt5), 0x21=CROP_OFF (full-frame 8-bit UYVY fmt6)
 //   byte5     len   : 8
 //   byte6..15 reserved (crop is automatic from measured IT68051 timing)
 //
@@ -37,6 +38,7 @@ module ft601_cmd_rx #(
     // decoded command
     output reg         cmd_soft_rst_req,
     output reg         cmd_tx_test_en,     // 0=normal stream, 1=400 MB/s FT601 TX counter
+    output reg         cmd_crop_en,        // 1=640x640 crop (default), 0=full-frame 8-bit UYVY
     output wire        cmd_active,         // high while a read owns the bus
     output wire        cmd_inhibit,        // also blocks the last write before read entry
     // selftest observability: OUT-path evidence (usb domain).  Every drained
@@ -131,6 +133,7 @@ module ft601_cmd_rx #(
             prev_word <= 32'h0;
             cmd_soft_rst_req <= 1'b0;
             cmd_tx_test_en <= 1'b0;
+            cmd_crop_en <= 1'b1;
             dbg_last_w0 <= 32'h0; dbg_last_w1 <= 32'h0;
             dbg_last_w2 <= 32'h0; dbg_last_w3 <= 32'h0;
             dbg_pkt_cnt <= 16'h0; dbg_magic_cnt <= 16'h0;
@@ -188,6 +191,10 @@ module ft601_cmd_rx #(
                                     cmd_tx_test_en <= 1'b1;
                                 end else if (data_q[7:0] == 8'h11) begin
                                     cmd_tx_test_en <= 1'b0;
+                                end else if (data_q[7:0] == 8'h20) begin
+                                    cmd_crop_en <= 1'b1;
+                                end else if (data_q[7:0] == 8'h21) begin
+                                    cmd_crop_en <= 1'b0;
                                 end
                             end
                             prev_word <= data_q;
@@ -215,6 +222,10 @@ module ft601_cmd_rx #(
                                     cmd_tx_test_en <= 1'b1;
                                 end else if (data_q[7:0] == 8'h11) begin
                                     cmd_tx_test_en <= 1'b0;
+                                end else if (data_q[7:0] == 8'h20) begin
+                                    cmd_crop_en <= 1'b1;
+                                end else if (data_q[7:0] == 8'h21) begin
+                                    cmd_crop_en <= 1'b0;
                                 end
                             end
                             prev_word <= data_q;

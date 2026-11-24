@@ -20,8 +20,9 @@
 module ddr3_line_buffer #(
     parameter integer RING_WORDS_LOG2  = 24,
     parameter [24:0] READ_WATERMARK    = 25'd64,
-    parameter [24:0] MAX_BACKLOG_WORDS = 25'd65536,
-    parameter integer BURST_WORDS      = 32
+    parameter [24:0] MAX_BACKLOG_WORDS = 25'd262144,
+    parameter integer BURST_WORDS      = 64,
+    parameter [10:0] WRITE_WATERMARK   = 11'd64
 ) (
     input  wire         clk_ui,
     input  wire         rst_n,
@@ -31,6 +32,7 @@ module ddr3_line_buffer #(
     input  wire [127:0] src_rd_data,
     input  wire         src_rd_valid,
     input  wire         src_rd_empty,
+    input  wire [10:0]  src_rd_avail_words,
 
     output wire         dst_wr_en,
     output wire [127:0] dst_wr_data,
@@ -54,13 +56,13 @@ module ddr3_line_buffer #(
 
     localparam [24:0] RING_WORDS = (25'd1 << RING_WORDS_LOG2);
     localparam [27:0] ADDR_LAST  = (28'd1 << (RING_WORDS_LOG2 + 3)) - 28'd8;
-    localparam [5:0]  BURST_LAST = BURST_WORDS[5:0] - 6'd1;
+    localparam [6:0]  BURST_LAST = BURST_WORDS[6:0] - 7'd1;
 
     reg [27:0] wr_addr, rd_addr;
     reg [24:0] occupancy;
     reg [10:0] read_pending;
     reg        dir_is_write;
-    reg [5:0]  burst_cnt;
+    reg [6:0]  burst_cnt;
     wire       burst_done = (burst_cnt >= BURST_LAST);
 
     // Two entries plus one in-flight FIFO read cover the registered-read
@@ -74,14 +76,17 @@ module ddr3_line_buffer #(
 
     assign src_rd_en = !src_rd_empty && (src_total < src_limit);
 
-    wire write_available = (src_count != 2'd0) && (occupancy < RING_WORDS);
-    wire write_ready = write_available && app_wr_data_rdy;
+    reg        wr_want_q, wr_burst_active;
+    reg [5:0]  wr_idle_cnt;
 
+    wire write_available = (src_count != 2'd0) && (occupancy < RING_WORDS);
     wire read_want = (occupancy >= READ_WATERMARK)
                    || (src_rd_empty && (occupancy != 25'd0));
     wire [24:0] read_unissued = occupancy - {{14{1'b0}}, read_pending};
     wire read_available = read_want && (read_unissued != 25'd0)
                         && (dst_wr_free_words > read_pending);
+    wire write_want = wr_burst_active || !read_available || (wr_idle_cnt == 6'd63);
+    wire write_ready = write_available && write_want && app_wr_data_rdy;
 
     // If both directions have work, alternate in BURST_WORDS-word chunks to
     // amortize DDR3 turnaround/row overhead; if either direction is idle, the
@@ -121,7 +126,10 @@ module ddr3_line_buffer #(
             occupancy <= 25'd0;
             read_pending <= 11'd0;
             dir_is_write <= 1'b1;
-            burst_cnt    <= 6'd0;
+            burst_cnt    <= 7'd0;
+            wr_want_q    <= 1'b0;
+            wr_burst_active <= 1'b0;
+            wr_idle_cnt  <= 6'd0;
             src_buf0 <= 128'd0;
             src_buf1 <= 128'd0;
             src_count <= 2'd0;
@@ -134,11 +142,27 @@ module ddr3_line_buffer #(
             occupancy <= 25'd0;
             read_pending <= 11'd0;
             dir_is_write <= 1'b1;
-            burst_cnt    <= 6'd0;
+            burst_cnt    <= 7'd0;
+            wr_want_q    <= 1'b0;
+            wr_burst_active <= 1'b0;
+            wr_idle_cnt  <= 6'd0;
             src_count <= 2'd0;
             src_pending <= 1'b0;
         end else begin
             src_pending <= src_rd_en;
+            wr_want_q <= (src_rd_avail_words >= WRITE_WATERMARK);
+            if (wr_want_q)
+                wr_burst_active <= 1'b1;
+            else if ((dir_is_write && write_fire && burst_done && read_available)
+                     || (src_count == 2'd0 && !src_pending && src_rd_empty))
+                wr_burst_active <= 1'b0;
+
+            if (src_count != 2'd0 && !wr_burst_active && !write_fire) begin
+                if (wr_idle_cnt != 6'd63)
+                    wr_idle_cnt <= wr_idle_cnt + 6'd1;
+            end else begin
+                wr_idle_cnt <= 6'd0;
+            end
 
             case ({src_rd_valid, write_fire})
                 2'b10: begin
@@ -168,26 +192,26 @@ module ddr3_line_buffer #(
                 if (dir_is_write) begin
                     if (burst_done && read_available) begin
                         dir_is_write <= 1'b0;
-                        burst_cnt    <= 6'd0;
+                        burst_cnt    <= 7'd0;
                     end else if (!burst_done) begin
-                        burst_cnt    <= burst_cnt + 6'd1;
+                        burst_cnt    <= burst_cnt + 7'd1;
                     end
                 end else begin
                     dir_is_write <= 1'b1;
-                    burst_cnt    <= 6'd1;
+                    burst_cnt    <= 7'd1;
                 end
             end else if (read_fire) begin
                 rd_addr <= (rd_addr == ADDR_LAST) ? 28'd0 : rd_addr + 28'd8;
                 if (!dir_is_write) begin
                     if (burst_done && write_ready) begin
                         dir_is_write <= 1'b1;
-                        burst_cnt    <= 6'd0;
+                        burst_cnt    <= 7'd0;
                     end else if (!burst_done) begin
-                        burst_cnt    <= burst_cnt + 6'd1;
+                        burst_cnt    <= burst_cnt + 7'd1;
                     end
                 end else begin
                     dir_is_write <= 1'b0;
-                    burst_cnt    <= 6'd1;
+                    burst_cnt    <= 7'd1;
                 end
             end
 

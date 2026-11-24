@@ -35,6 +35,7 @@ module video_stream #(
     input  wire         hs_s,
     input  wire         vs_s,
     input  wire         stream_en,
+    input  wire         crop_en,
     input  wire [2:0]   pixel_fmt,
     input  wire [11:0]  crop_x0,
     input  wire [11:0]  crop_y0,
@@ -53,6 +54,7 @@ module video_stream #(
 );
 
     localparam [2:0] FMT_UYVY8 = 3'd0;
+    localparam [2:0] FMT_UYVY8_FULL = 3'd6;
     localparam [7:0] PAY128_RAW_M1 = PACK_422 ? 8'd99 : 8'd159;
     localparam [10:0] LINE_WORDS = PACK_422 ? 11'd101 : 11'd161;
 
@@ -140,25 +142,43 @@ module video_stream #(
                    && (de_w_q < htot_q) && (htot_q <= 13'd4095);
 
     // ------------------------------------------------ crop/format frame latch
-    reg [11:0] x0_q, y0_q;
+    reg [11:0] y0_q, h_start_q, h_end_q;
     reg [2:0] fmt_q;
     reg en_q;
-    wire [11:0] x0_eff = {crop_x0[11:2], 2'b00};
+    reg crop_en_q;
+    reg [11:0] full_de_w_q, v_lines_q, v_lines_m1_q;
+    reg [9:0]  pay_m1_q;
+    reg [10:0] line_words_q;
+    wire [11:0] v_lines_next = crop_en ? 12'd640 : exp_v_act;
     always @(posedge clk_vid or negedge rstn) begin
         if (!rstn) begin
-            x0_q <= 12'd960;
             y0_q <= 12'd400;
+            h_start_q <= 12'd240;
+            h_end_q <= 12'd400;
             fmt_q <= FMT_UYVY8;
             en_q <= 1'b0;
             exp_de_w_q <= 12'd0;
             exp_v_act_q <= 12'd0;
+            crop_en_q <= 1'b1;
+            full_de_w_q <= 12'd160;
+            v_lines_q <= 12'd640;
+            v_lines_m1_q <= 12'd639;
+            pay_m1_q <= {2'd0, PAY128_RAW_M1};
+            line_words_q <= LINE_WORDS;
         end else if (vs_rise) begin
-            x0_q <= x0_eff;
             y0_q <= crop_y0;
+            h_start_q <= crop_en ? {2'b00, crop_x0[11:2]} : 12'd0;
+            h_end_q <= crop_en ? ({2'b00, crop_x0[11:2]} + 12'd160) : {exp_de_w[11:1], 1'b0};
             fmt_q <= pixel_fmt;
             en_q <= stream_en;
             exp_de_w_q <= exp_de_w;
             exp_v_act_q <= exp_v_act;
+            crop_en_q <= crop_en;
+            full_de_w_q <= {exp_de_w[11:1], 1'b0};
+            v_lines_q <= v_lines_next;
+            v_lines_m1_q <= v_lines_next - 12'd1;
+            pay_m1_q <= crop_en ? {2'd0, PAY128_RAW_M1} : (exp_de_w[10:1] - 10'd1);
+            line_words_q <= crop_en ? LINE_WORDS : ({1'b0, exp_de_w[10:1]} + 11'd1);
         end
     end
 
@@ -176,19 +196,21 @@ module video_stream #(
         else       dim_mismatch <= exp_valid && (h_bad || v_bad);
     end
 
-    wire in_line = (line_cnt >= {1'b0, y0_q})
-                 && (line_cnt < ({1'b0, y0_q} + 13'd640));
-    wire [9:0] line_idx = line_cnt[9:0] - y0_q[9:0];
-    wire eolf = (line_idx == 10'd639);
-    wire [11:0] crop_r_end = {2'b0, x0_q[11:2]} + 12'd160;
-    wire crop_fits = (de_w_q >= {1'b0, crop_r_end});
+    wire in_line = crop_en_q
+                 ? ((line_cnt >= {1'b0, y0_q}) && (line_cnt < ({1'b0, y0_q} + 13'd640)))
+                 : (line_cnt < {1'b0, v_lines_q});
+    wire [11:0] line_idx = crop_en_q ? (line_cnt[11:0] - y0_q) : line_cnt[11:0];
+    wire eolf = (line_idx == v_lines_m1_q);
+    wire full_fits = exp_valid && (full_de_w_q >= 12'd40) && (full_de_w_q <= 12'd640)
+                  && (de_w_q >= {1'b0, full_de_w_q});
+    wire crop_fits = crop_en_q ? (de_w_q >= {1'b0, h_end_q}) : full_fits;
 
-    reg       in_line_q, eolf_next_q, crop_fits_q, eolf_q;
-    reg [9:0] line_idx_q;
+    reg        in_line_q, eolf_next_q, crop_fits_q, eolf_q;
+    reg [11:0] line_idx_q;
     always @(posedge clk_vid or negedge rstn) begin
         if (!rstn) begin
             in_line_q   <= 1'b0;
-            line_idx_q  <= 10'd0;
+            line_idx_q  <= 12'd0;
             eolf_next_q <= 1'b0;
             crop_fits_q <= 1'b0;
         end else begin
@@ -202,14 +224,10 @@ module video_stream #(
     // ------------------------------------------------------- crop word gate
     // Each aligned PCLK contains four consecutive pixels: rising Pixel0/1
     // followed by falling Pixel2/3.  At de_rise, r_cnt has not yet been loaded
-    // with one, so explicitly use pixel base zero for that first word.
+    // with one, so explicitly use PCLK index zero for that first word.
     wire word_raw = de_s & en_q;
-    wire [15:0] base_r = de_rise ? 16'd0 : {1'b0, r_cnt, 2'b00};
-    wire [15:0] base_f = base_r + 16'd2;
-    wire [15:0] x0_16 = {4'b0, x0_q};
-    wire [15:0] crop_end = x0_16 + 16'd640;
-    wire in_f = word_raw && (base_f >= x0_16) && ((base_f + 16'd2) <= crop_end);
-    wire in_r = word_raw && (base_r >= x0_16) && ((base_r + 16'd2) <= crop_end);
+    wire [12:0] r_cnt_eff = de_rise ? 13'd0 : r_cnt;
+    wire pair_v = word_raw && (r_cnt_eff >= {1'b0, h_start_q}) && (r_cnt_eff < {1'b0, h_end_q});
 
     // AUTO_FORMAT transparent transport: p[29:20], p[19:10], p[9:0] retain
     // their original IT68051 pin/channel meanings.
@@ -237,26 +255,33 @@ module video_stream #(
     wire [255:0] pack_sum = pack_acc | ({176'd0, raw80} << pack_count);
     wire         pack_emit = (pack_count >= 8'd48); // count + 80 >= 128
 
-    // The IDDR has already aligned both edge words; no fabric shift pipeline
-    // is needed.  With the four-pixel crop alignment, in_r and in_f are equal.
-    wire pair_v = in_r & in_f;
+    // 8-bit YUY2 2-PCLK packer for full-frame mode (zero extra latency):
+    // Each PCLK carries 4 pixels (Y0,Cb0,Y1,Cr0 + Y2,Cb1,Y3,Cr1) = 64 bits.
+    // Two PCLKs fill one 128-bit FIFO word (8 pixels = 16 bytes).
+    wire [31:0] yuy2_r = {word_r[59:52], word_r[49:42], word_r[29:22], word_r[19:12]};
+    wire [31:0] yuy2_f = {word_f[59:52], word_f[49:42], word_f[29:22], word_f[19:12]};
+    wire [63:0] yuy2_64 = {yuy2_f, yuy2_r};
+    reg  [63:0] uyvy_lo;
+    reg         half_tog;
 
     // -------------------------------------------------------- packet writer
     reg in_packet, in_status, pad_packet;
-    reg [7:0] pay_cnt;
+    reg [9:0] pay_cnt;
     reg drop_latch;
     reg [15:0] drop_cnt;
 
     wire line_start = pre_rise & en_q & stream_en & in_line_q & !dim_mismatch;
-    wire [10:0] reserve_words = LINE_WORDS + 11'd4 + (eolf_next_q ? 11'd1 : 11'd0);
+    wire [10:0] reserve_words = line_words_q + 11'd4 + (eolf_next_q ? 11'd1 : 11'd0);
     wire fifo_room = (wr_free_words >= reserve_words) && !ddr_throttle;
     reg  fifo_room_q;
     always @(posedge clk_vid or negedge rstn) begin
         if (!rstn) fifo_room_q <= 1'b0;
         else       fifo_room_q <= fifo_room;
     end
-    wire raw_last = pair_v && (pay_cnt == PAY128_RAW_M1) &&
-                    (!PACK_422 || pack_emit);
+    wire word_emit = crop_en_q ? (!PACK_422 || pack_emit) : half_tog;
+    wire raw_last = pair_v && (pay_cnt == pay_m1_q) && word_emit;
+    wire [2:0]  hdr_fmt  = crop_en_q ? fmt_q : FMT_UYVY8_FULL;
+    wire [15:0] hdr_meta = crop_en_q ? 16'h0 : {2'b00, full_de_w_q, 2'b00};
 
     always @(posedge clk_vid or negedge rstn) begin
         if (!rstn) begin
@@ -266,24 +291,30 @@ module video_stream #(
             in_status <= 1'b0;
             pad_packet <= 1'b0;
             eolf_q <= 1'b0;
-            pay_cnt <= 8'd0;
+            pay_cnt <= 10'd0;
             drop_latch <= 1'b0;
             drop_cnt <= 16'd0;
             pack_acc <= 256'd0;
             pack_count <= 8'd0;
+            uyvy_lo <= 64'd0;
+            half_tog <= 1'b0;
         end else begin
             wr_en <= 1'b0;
+            wr_data <= (!crop_en_q) ? {yuy2_64, uyvy_lo}
+                     : (!PACK_422)  ? raw_quad
+                     :                pack_sum[127:0];
             if (in_packet && pad_packet) begin
                 wr_en <= 1'b1;
                 wr_data <= 128'd0;
-                if (pay_cnt == PAY128_RAW_M1) begin
+                if (pay_cnt == pay_m1_q) begin
                     in_packet <= 1'b0;
                     pad_packet <= 1'b0;
-                    pay_cnt <= 8'd0;
+                    pay_cnt <= 10'd0;
                     pack_acc <= 256'd0;
                     pack_count <= 8'd0;
+                    half_tog <= 1'b0;
                 end else begin
-                    pay_cnt <= pay_cnt + 8'd1;
+                    pay_cnt <= pay_cnt + 10'd1;
                 end
             end else if (in_packet && (!de_s || vs_rise || !en_q || !stream_en)) begin
                 pad_packet <= 1'b1;
@@ -292,6 +323,7 @@ module video_stream #(
                 drop_latch <= 1'b0;
                 pack_acc <= 256'd0;
                 pack_count <= 8'd0;
+                half_tog <= 1'b0;
             end else if (line_start && crop_fits_q
                          && !in_packet && !in_status) begin
                 if (fifo_room_q) begin
@@ -301,25 +333,32 @@ module video_stream #(
                     in_packet <= 1'b1;
                     pad_packet <= 1'b0;
                     eolf_q <= eolf_next_q;
-                    pay_cnt <= 8'd0;
+                    pay_cnt <= 10'd0;
                     drop_latch <= 1'b0;
                     pack_acc <= 256'd0;
                     pack_count <= 8'd0;
+                    half_tog <= 1'b0;
                     wr_en <= 1'b1;
                     wr_data <= {status_bits, drop_cnt,
-                                24'hA551C2, 3'd0, fmt_q, drop_latch, eolf_next_q,
-                                16'h0, 6'h0, line_idx_q, frame_idx};
+                                24'hA551C2, 3'd0, hdr_fmt, drop_latch, eolf_next_q,
+                                hdr_meta, 4'h0, line_idx_q, frame_idx};
                 end else begin
                     drop_latch <= 1'b1;
                     drop_cnt <= drop_cnt + 16'd1;
                 end
             end else if (in_packet && pair_v) begin
-                if (!PACK_422) begin
+                if (!crop_en_q) begin
+                    if (half_tog) begin
+                        wr_en <= 1'b1;
+                        half_tog <= 1'b0;
+                    end else begin
+                        uyvy_lo <= yuy2_64;
+                        half_tog <= 1'b1;
+                    end
+                end else if (!PACK_422) begin
                     wr_en <= 1'b1;
-                    wr_data <= raw_quad;
                 end else if (pack_emit) begin
                     wr_en <= 1'b1;
-                    wr_data <= pack_sum[127:0];
                     pack_acc <= pack_sum >> 128;
                     pack_count <= pack_count - 8'd48;
                 end else begin
@@ -328,18 +367,19 @@ module video_stream #(
                 end
                 if (raw_last) begin
                     in_packet <= 1'b0;
-                    pay_cnt <= 8'd0;
+                    pay_cnt <= 10'd0;
                     pack_acc <= 256'd0;
                     pack_count <= 8'd0;
+                    half_tog <= 1'b0;
                     if (eolf_q) in_status <= 1'b1;
-                end else if (!PACK_422 || pack_emit) begin
-                    pay_cnt <= pay_cnt + 8'd1;
+                end else if (word_emit) begin
+                    pay_cnt <= pay_cnt + 10'd1;
                 end
             end else if (in_status) begin
                 wr_en <= 1'b1;
                 wr_data <= {status_bits, drop_cnt,
-                            24'hA551C2, 3'd1, fmt_q, 1'b0, 1'b1,
-                            16'h0, 16'hFFFF, frame_idx};
+                            24'hA551C2, 3'd1, hdr_fmt, 1'b0, 1'b1,
+                            crop_en_q ? 16'h0 : {4'h0, v_lines_q}, 16'hFFFF, frame_idx};
                 in_status <= 1'b0;
             end
         end

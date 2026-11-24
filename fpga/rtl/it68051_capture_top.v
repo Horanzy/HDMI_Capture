@@ -457,6 +457,14 @@ module it68051_capture_top #(
     end
     wire cmd_soft_rst_req_50m = soft_rst_sync_50m[2] ^ soft_rst_sync_50m[1];
 
+    // CDC for cmd_crop_en: clk_usb -> clk_vid
+    wire cmd_crop_en;
+    reg [1:0] crop_en_vsync;
+    always @(posedge clk_vid or negedge vid_rstn) begin
+        if (!vid_rstn) crop_en_vsync <= 2'b11;
+        else           crop_en_vsync <= {crop_en_vsync[0], cmd_crop_en};
+    end
+
     // ===================================================== video capture
     iddr_bus_in u_iddr (
         .rstn    (vid_rstn),
@@ -483,6 +491,7 @@ module it68051_capture_top #(
         .hs_s         (hs_s),
         .vs_s         (vs_s),
         .stream_en    (stream_en_v),
+        .crop_en      (crop_en_vsync[1]),
         .pixel_fmt    (pixel_fmt_v),
         .crop_x0      (crop_x0_v),
         .crop_y0      (crop_y0_v),
@@ -529,19 +538,21 @@ module it68051_capture_top #(
         end
     endgenerate
 
+    wire [10:0] ddr_src_avail;
     async_fifo_dc #(.DW(128), .DEPTH_LOG2(FIFO_LOG2)) u_ddr_wr_fifo (
-        .wr_clk       (fifo_wr_clk),
-        .wr_rstn      (fifo_wr_rstn),
-        .wr_en        (fifo_wr_en),
-        .wr_data      (fifo_wr_data),
-        .wr_full      (fifo_wr_full),
-        .wr_free_words(fifo_free),
-        .rd_clk       (ddr_ui_clk),
-        .rd_rstn      (ddr_ui_rstn),
-        .rd_en        (ddr_src_rd_en),
-        .rd_data      (ddr_src_rd_data),
-        .rd_valid     (ddr_src_rd_valid),
-        .rd_empty     (ddr_src_rd_empty)
+        .wr_clk        (fifo_wr_clk),
+        .wr_rstn       (fifo_wr_rstn),
+        .wr_en         (fifo_wr_en),
+        .wr_data       (fifo_wr_data),
+        .wr_full       (fifo_wr_full),
+        .wr_free_words (fifo_free),
+        .rd_clk        (ddr_ui_clk),
+        .rd_rstn       (ddr_ui_rstn),
+        .rd_en         (ddr_src_rd_en),
+        .rd_data       (ddr_src_rd_data),
+        .rd_valid      (ddr_src_rd_valid),
+        .rd_empty      (ddr_src_rd_empty),
+        .rd_avail_words(ddr_src_avail)
     );
 
     async_fifo_dc #(.DW(128), .DEPTH_LOG2(FIFO_LOG2)) u_ddr_rd_fifo (
@@ -612,6 +623,7 @@ module it68051_capture_top #(
         .src_rd_data          (ddr_src_rd_data),
         .src_rd_valid         (ddr_src_rd_valid),
         .src_rd_empty         (ddr_src_rd_empty),
+        .src_rd_avail_words   (ddr_src_avail),
         .dst_wr_en            (ddr_dst_wr_en),
         .dst_wr_data          (ddr_dst_wr_data),
         .dst_wr_free_words    (ddr_dst_free),
@@ -736,6 +748,7 @@ module it68051_capture_top #(
         .rd_n            (cmd_rd_n),
         .cmd_soft_rst_req(cmd_soft_rst_req),
         .cmd_tx_test_en  (cmd_tx_test_en),
+        .cmd_crop_en     (cmd_crop_en),
         .cmd_active      (cmd_active),
         .cmd_inhibit     (cmd_inhibit),
         .dbg_last_w0     (cmd_dbg_last_w0),
